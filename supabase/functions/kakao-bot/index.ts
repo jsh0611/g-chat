@@ -2,6 +2,10 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
 import OpenAI from "https://esm.sh/openai@4"
 import { HOME_URL, HOME_URL_RE, matchMenuLinks, type MenuLink } from "./menu_links.ts"
+import { handleFeedbackRequest, isFeedbackRequest, ratingQuickReplies, supabaseFeedbackStore } from "./feedback.ts"
+
+// 만족도 평가 블록 ID(오픈빌더) — 없으면 평가 버튼을 붙이지 않는다(지금과 똑같이 동작)
+const FEEDBACK_BLOCK_ID = Deno.env.get('FEEDBACK_BLOCK_ID') || undefined;
 
 // factchat 게이트웨이 키 여러 개를 순서대로 사용 — 앞 키가 402(월 크레딧 소진)면 다음 키로 넘어간다.
 // supabase secrets: OPENAI_API_KEY(1순위), OPENAI_API_KEY2(예비). 예비 키가 없으면 1순위만 쓴다.
@@ -444,6 +448,21 @@ serve(async (req) => {
       { headers: { "Content-Type": "application/json" } }
     );
   }
+  // 1-1. 만족도 평가 클릭(action.clientExtra.fb)은 LLM·백그라운드 처리 전에 걸러 바로 응답한다.
+  //      평가 블록 요청엔 callbackUrl 이 없어 useCallback 을 쓸 수 없다. conversations 에도 저장하지 않는다.
+  if (isFeedbackRequest(payload)) {
+    const store = supabaseFeedbackStore(createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
+    ));
+    const body = await handleFeedbackRequest(payload, store, {
+      blockId: FEEDBACK_BLOCK_ID,
+      // @ts-ignore: Supabase Edge Runtime 전역 — 3초 안에 저장이 안 끝나면 응답 뒤에도 이어서 저장
+      waitUntil: (p: Promise<unknown>) => EdgeRuntime.waitUntil(p),
+    });
+    return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  }
+
   const userMessage = payload.userRequest?.utterance; // 유저가 친 채팅
   const callbackUrl = payload.userRequest?.callbackUrl; // 카카오톡 콜백 주소
   const userId = payload.userRequest?.user?.id ?? 'anonymous'; // 대화 맥락 구분용 사용자 ID
@@ -617,19 +636,27 @@ serve(async (req) => {
       const linkTitles = new Map<string, string>();
       // 답변 저장 + 카카오 콜백 전송 (모든 분기 공통) — 전송 직전 유출 가드 통과
       // 대화 기록에는 주소가 든 원문을 남긴다(이어지는 질문의 재작성·맥락용)
-      const finish = async (rawAnswer: string) => {
+      // rate: 본 답변만 true — 만족도 평가 버튼(quickReplies)을 붙인다. 답변 식별자는 저장된 챗봇 행 id.
+      //       FEEDBACK_BLOCK_ID 가 없거나, 저장 실패로 id 가 없거나, 시설 목록을 보여주며 되묻는 답변이면 붙이지 않는다.
+      const finish = async (rawAnswer: string, opts: { rate?: boolean } = {}) => {
         const answer = applyMenuLinks(guardPromptLeak(rawAnswer), menuMatches);
-        await supabase.from('conversations').insert([
+        const { data: savedRows, error: saveError } = await supabase.from('conversations').insert([
           { user_id: userId, role: 'user', content: userMessage },
           { user_id: userId, role: 'assistant', content: answer },
-        ]);
+        ]).select('id, role');
+        if (saveError) console.error('대화 저장 실패:', saveError.message);
+        const answerId = savedRows?.find((r: any) => r.role === 'assistant')?.id;
+        const quickReplies = opts.rate ? ratingQuickReplies(answer, answerId, FEEDBACK_BLOCK_ID) : undefined;
         if (callbackUrl) {
           const cbRes = await fetch(callbackUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               version: "2.0",
-              template: { outputs: toKakaoOutputs(answer, linkTitles, menuMatches) }
+              template: {
+                outputs: toKakaoOutputs(answer, linkTitles, menuMatches),
+                ...(quickReplies ? { quickReplies } : {}),
+              }
             })
           });
           console.log("콜백 전송 결과:", cbRes.status, await cbRes.text());
@@ -1257,8 +1284,8 @@ ${contextText}${contactBlock}${freeInfoBlock}${menuBlock}`,
       // 개인 번호 2차 방어: 자료에서 가렸어도 대화 이력 등으로 섞여 들어온 번호가 답변에 나오지 않게
       const answer = stripMarkdown(completion.choices[0].message.content ?? "").replace(MOBILE, MOBILE_MASK);
 
-      // [C-2]+[D] 대화 저장 후 카카오톡 콜백 URL로 최종 답변 전송
-      await finish(answer);
+      // [C-2]+[D] 대화 저장 후 카카오톡 콜백 URL로 최종 답변 전송 (본 답변만 만족도 평가 버튼)
+      await finish(answer, { rate: true });
 
     } catch (error) {
       console.error("백그라운드 에러:", error);
