@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
 import OpenAI from "https://esm.sh/openai@4"
+import { HOME_URL, HOME_URL_RE, matchMenuLinks, type MenuLink } from "./menu_links.ts"
 
 // factchat 게이트웨이 키 여러 개를 순서대로 사용 — 앞 키가 402(월 크레딧 소진)면 다음 키로 넘어간다.
 // supabase secrets: OPENAI_API_KEY(1순위), OPENAI_API_KEY2(예비). 예비 키가 없으면 1순위만 쓴다.
@@ -306,17 +307,64 @@ const LINK_DOMAIN_LABELS: [RegExp, string][] = [
 const fitLabel = (s: string) =>
   s.length <= KAKAO_BTN_LABEL_MAX ? s : s.slice(0, KAKAO_BTN_LABEL_MAX - 1) + '…';
 // linkTitles: URL → 시설명 (공단 시설안내 페이지만 — 게시글 제목은 길어 버튼 이름으로 쓰지 않는다)
-function linkLabel(url: string, lineLabel: string, linkTitles: Map<string, string>) {
+// menuLabels: 바로가기 메뉴 주소표(menu_links.ts)의 주소 → 버튼 이름 (가장 우선)
+function linkLabel(url: string, lineLabel: string, linkTitles: Map<string, string>, menuLabels: Map<string, string>) {
+  const menuLabel = menuLabels.get(url);
+  if (menuLabel) return menuLabel;
   if (lineLabel) return fitLabel(lineLabel);
   const title = linkTitles.get(url);
   if (title) return fitLabel(title.length <= KAKAO_BTN_LABEL_MAX - 3 ? `${title} 안내` : title);
   return LINK_DOMAIN_LABELS.find(([re]) => re.test(url))?.[1] ?? '링크 열기';
 }
-function toKakaoOutputs(text: string, linkTitles: Map<string, string> = new Map()) {
+
+const trimUrl = (u: string) => u.replace(/[.,;:!?]+$/, '');
+const sameUrl = (a: string, b: string) => a.replace(/\/+$/, '') === b.replace(/\/+$/, '');
+// 메뉴 게시판(칭찬합시다·불편사항신고)의 개별 게시글 주소인지 — mv_data(base64) 안의 nav_code 로 판단
+function isBoardPostOf(url: string, navCodes: string[]): boolean {
+  const mv = url.match(/mv_data=([A-Za-z0-9+/=]+)/)?.[1];
+  if (!mv || !navCodes.length) return false;
+  try { const decoded = atob(mv); return navCodes.some((c) => decoded.includes(`nav_code=${c}`)); }
+  catch { return false; }
+}
+// drop 에 걸리는 주소를 본문에서 지운다. 주소를 빼고 남은 글이 짧은 이름표뿐이면 그 줄째 지운다.
+function dropUrls(text: string, drop: (url: string) => boolean): string {
+  return text.split('\n').flatMap((line) => {
+    const urls = (line.match(URL_RE) ?? []).map(trimUrl);
+    const gone = urls.filter(drop);
+    if (!gone.length) return [line];
+    let rest = line;
+    for (const u of gone) rest = rest.replace(u, '');
+    rest = rest.replace(/\([^()]*[:：]\s*\)|\(\s*\)/g, '').replace(/ {2,}/g, ' ')
+      .replace(/\s+([.,])/g, '$1').replace(/[\s:：→-]+$/, '').trimEnd();
+    const bare = rest.replace(/[🔗👉📎•▶︎\s]/gu, ' ').trim();
+    return gone.length === urls.length && bare.length <= KAKAO_BTN_LABEL_MAX ? [] : [rest];
+  }).join('\n');
+}
+
+// tail(메뉴 주소 줄)이 잘리지 않게 마지막 말풍선 끝에 붙인다 — 자리가 모자라면 앞 본문을 줄인다
+function textOutputsWithTail(text: string, tail: string) {
+  const outs = toSimpleTextOutputs(text);
+  if (!tail) return outs;
+  const last = outs.at(-1)?.simpleText;
+  if (!last) return toSimpleTextOutputs(tail);
+  const room = KAKAO_TEXT_MAX - tail.length - 2;
+  last.text = `${last.text.length > room ? last.text.slice(0, Math.max(0, room)) : last.text}\n\n${tail}`;
+  return outs;
+}
+
+// menus: 코드가 정한 바로가기 메뉴(applyMenuLinks가 본문 끝에 "👉 이름: 주소" 줄로 넣어 둔다) — 버튼 맨 앞에 둔다.
+// 홈페이지 첫 화면 주소뿐인 링크는 보내지 않는다(홈페이지 주소를 물어 home 메뉴가 붙은 경우만 대표 주소 1개 허용).
+// 메뉴 게시판의 개별 게시글 링크는 메뉴 목록 버튼과 겹치므로 뺀다.
+function toKakaoOutputs(text: string, linkTitles: Map<string, string> = new Map(), menus: MenuLink[] = []) {
+  const menuLabels = new Map(menus.flatMap((m) => m.links.map((l) => [l.url, l.label] as [string, string])));
+  const allowHome = menus.some((m) => m.links.some((l) => l.url === HOME_URL));
+  const navCodes = menus.flatMap((m) => m.links.map((l) => l.url.match(/nav_code=([A-Za-z0-9]+)/)?.[1] ?? '')).filter(Boolean);
+  text = dropUrls(text, (u) =>
+    (HOME_URL_RE.test(u) && !(allowHome && sameUrl(u, HOME_URL))) || isBoardPostOf(u, navCodes));
   const links: { label: string; webLinkUrl: string }[] = [];
   const lines: string[] = [];
   for (const line of text.split('\n')) {
-    const urls = (line.match(URL_RE) ?? []).map((u) => u.replace(/[.,;:!?]+$/, ''));
+    const urls = (line.match(URL_RE) ?? []).map(trimUrl);
     if (urls.length === 0) { lines.push(line); continue; }
     let rest = line.replace(URL_RE, '')
       .replace(/\([^()]*[:：]\s*\)|\(\s*\)/g, '')          // "(안내 페이지: )", "()" 같은 빈 괄호
@@ -327,21 +375,61 @@ function toKakaoOutputs(text: string, linkTitles: Map<string, string> = new Map(
     const isLabelLine = bare.length <= KAKAO_BTN_LABEL_MAX || (/^\s*[🔗👉📎▶]/u.test(rest) && bare.length <= 25);
     for (const u of urls) {
       if (!links.some((l) => l.webLinkUrl === u)) {
-        links.push({ label: linkLabel(u, isLabelLine && urls.length === 1 ? bare : '', linkTitles), webLinkUrl: u });
+        links.push({ label: linkLabel(u, isLabelLine && urls.length === 1 ? bare : '', linkTitles, menuLabels), webLinkUrl: u });
       }
     }
-    if (!isLabelLine) lines.push(rest);
+    // 공단 홈페이지 주소를 물은 경우 문장 속 대표 주소는 본문에도 남긴다("주소는 https://www.dhsisul.org 예요")
+    const keepHomeInline = allowHome && urls.some((u) => sameUrl(u, HOME_URL));
+    if (!isLabelLine) lines.push(keepHomeInline ? line : rest);
   }
   if (links.length === 0) return toSimpleTextOutputs(text);
+  // 코드가 정한 메뉴 버튼을 앞으로 (sort는 안정 정렬이라 나머지 순서는 그대로)
+  links.sort((a, b) => Number(menuLabels.has(b.webLinkUrl)) - Number(menuLabels.has(a.webLinkUrl)));
   const body = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   const textOutputs = toSimpleTextOutputs(body);
-  if (links.length > 3 || textOutputs.length > 2 || !body) return toSimpleTextOutputs(text);
+  if (links.length > 3 || textOutputs.length > 2 || !body) {
+    // 버튼을 못 달면 본문에 주소를 남긴다 — 본문이 말풍선 3개를 넘어 잘려도 메뉴 주소 줄은 마지막 말풍선 끝에 남긴다
+    const isMenuLine = (l: string) => [...menuLabels.keys()].some((u) => l.includes(u));
+    const all = text.split('\n');
+    return textOutputsWithTail(all.filter((l) => !isMenuLine(l)).join('\n').trimEnd(), all.filter(isMenuLine).join('\n'));
+  }
   return [...textOutputs, {
     textCard: {
       description: '아래 버튼을 눌러 자세한 내용을 확인해 주세요.',
       buttons: links.map((l) => ({ action: 'webLink', ...l })),
     },
   }];
+}
+
+// 답변의 마지막 제안 질문(링크 줄 제외 마지막 줄이 ?로 끝남) 앞에 한 줄을 넣는다 — 질문이 계속 마지막에 남아
+// endsWithQuestion(짧은 수락 판단)이 그대로 동작한다. 질문이 없으면 마지막 내용 줄 뒤(링크 줄 앞)에 넣는다.
+function insertBeforeClosingQuestion(answer: string, insert: string): string {
+  const lines = answer.split('\n');
+  let i = lines.length - 1;
+  while (i >= 0 && (!lines[i].trim() || /https?:\/\//.test(lines[i]))) i--;
+  if (i < 0) return `${insert}\n\n${answer}`;
+  if (!/[?？]\s*$/.test(lines[i])) {
+    lines.splice(i + 1, 0, '', insert);
+    return lines.join('\n');
+  }
+  // "설명 문장. 제안 질문?"처럼 한 줄에 붙어 있으면 질문 문장만 떼어 그 앞에 넣는다
+  const m = lines[i].match(/^(.*[.!]|.*(?:요|다))\s+([^.!?？]+[?？])\s*$/);
+  if (m) lines.splice(i, 1, m[1], '', insert, '', m[2]);
+  else lines.splice(i, 0, insert, '');
+  return lines.join('\n');
+}
+
+// 바로가기 메뉴가 매칭된 답변: 메뉴 경로가 빠졌으면 코드가 넣고, 주소표의 주소를 "👉 이름: 주소" 줄로 붙인다
+// (toKakaoOutputs가 이 줄을 버튼으로 바꾸고, 본문이 길어 버튼을 못 달면 이 줄이 본문에 그대로 남는다)
+const normPath = (s: string) => s.replace(/[\s→>›＞\-]/g, '');
+function applyMenuLinks(answer: string, menus: MenuLink[]): string {
+  if (!menus.length) return answer;
+  let out = answer;
+  for (const m of menus) {
+    if (m.path && !normPath(out).includes(normPath(m.path))) out = insertBeforeClosingQuestion(out, `홈페이지 경로: ${m.path}`);
+  }
+  const linkLines = menus.flatMap((m) => m.links).map((l) => `👉 ${l.label}: ${l.url}`);
+  return `${out.trimEnd()}\n\n${linkLines.join('\n')}`;
 }
 
 serve(async (req) => {
@@ -504,7 +592,17 @@ serve(async (req) => {
         }),
       ]);
       const rawIntent = intentRes.choices[0].message.content?.trim().toLowerCase() ?? '';
-      const intent = ['chitchat', 'transport', 'event', 'tour', 'facility', 'timely', 'general'].includes(rawIntent) ? rawIntent : 'general';
+      const baseIntent = ['chitchat', 'transport', 'event', 'tour', 'facility', 'timely', 'general'].includes(rawIntent) ? rawIntent : 'general';
+
+      // [A-0b] 바로가기 메뉴(칭찬·불편신고·SNS·시내버스·공단 홈페이지) — 주소는 코드가 menu_links.ts 표에서 붙인다.
+      // 원래 질문만 검사한다(재작성 질문은 앞 주제를 끌고 와 엉뚱한 버튼이 붙을 수 있다). 단 직전 제안 질문에
+      // "응/네"로 수락한 경우만 재작성 질문(=수락한 제안 내용)을 검사한다.
+      // 매칭되면 잡담·수영장 되묻기·교통(TAGO 슬롯) 분기로 끝나지 않고 일반 답변으로 간다.
+      const lastAnswer = history.filter((h: any) => h.role === 'assistant').at(-1)?.content;
+      const acceptedSuggestion = BARE_ACCEPT.test(userMessage) && endsWithQuestion(lastAnswer);
+      const menuMatches = matchMenuLinks(acceptedSuggestion ? searchQuery : userMessage);
+      const intent = menuMatches.length && (baseIntent === 'chitchat' || baseIntent === 'transport') ? 'general' : baseIntent;
+      if (menuMatches.length) console.log(`바로가기 메뉴: ${menuMatches.map((m) => m.id).join(',')} (의도 ${baseIntent} → ${intent})`);
       // 예약 질문은 "예매"→"예약" 통일 + '예약' 키워드를 추가해, 예약 링크("예약 홈페이지: URL")가
       // 주입된 시설 청크가 검색되도록 한다. (링크는 답변 텍스트로 안내 — 별도 버튼 카드는 중복이라 제거)
       const isReservationQuestion = /예약|예매/.test(userMessage);
@@ -520,7 +618,7 @@ serve(async (req) => {
       // 답변 저장 + 카카오 콜백 전송 (모든 분기 공통) — 전송 직전 유출 가드 통과
       // 대화 기록에는 주소가 든 원문을 남긴다(이어지는 질문의 재작성·맥락용)
       const finish = async (rawAnswer: string) => {
-        const answer = guardPromptLeak(rawAnswer);
+        const answer = applyMenuLinks(guardPromptLeak(rawAnswer), menuMatches);
         await supabase.from('conversations').insert([
           { user_id: userId, role: 'user', content: userMessage },
           { user_id: userId, role: 'assistant', content: answer },
@@ -531,7 +629,7 @@ serve(async (req) => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               version: "2.0",
-              template: { outputs: toKakaoOutputs(answer, linkTitles) }
+              template: { outputs: toKakaoOutputs(answer, linkTitles, menuMatches) }
             })
           });
           console.log("콜백 전송 결과:", cbRes.status, await cbRes.text());
@@ -539,7 +637,7 @@ serve(async (req) => {
       };
 
       // 제안·질문이 없던 답변 뒤의 "응"/"네"만 온 경우 → 무엇이 궁금한지 되묻는다 (BARE_ACCEPT 주석 참고)
-      const lastAnswer = history.filter((h: any) => h.role === 'assistant').at(-1)?.content;
+      // (이 경우 acceptedSuggestion 이 false 라 menuMatches 는 원래 질문 "응"으로만 검사돼 비어 있다)
       if (BARE_ACCEPT.test(userMessage) && !endsWithQuestion(lastAnswer)) {
         console.log(`짧은 수락인데 직전 제안 없음 → 되묻기: ${userMessage}`);
         await finish(ACCEPT_CLARIFY);
@@ -582,7 +680,8 @@ serve(async (req) => {
       // searchQuery 는 재작성기가 이전 대화의 시설명을 넣은 질문이라, 앞서 시설을 말했으면 되묻지 않는다.
       // 사용자가 시설명으로 답하면 재작성기가 직전 질문과 합쳐 "해오름스포츠센터 수영장 …?" 으로 만든다.
       const poolText = `${userMessage} ${searchQuery}`;
-      if (POOL_QUESTION.test(poolText) && !POOL_FACILITY.test(poolText) && !POOL_SKIP.test(poolText)) {
+      // 바로가기 메뉴 질문("수영장 직원분을 칭찬하고 싶어요")은 수영장을 되묻지 않는다
+      if (!menuMatches.length && POOL_QUESTION.test(poolText) && !POOL_FACILITY.test(poolText) && !POOL_SKIP.test(poolText)) {
         console.log(`의도: ${intent}, 수영장 시설 되묻기: ${searchQuery}`);
         await finish(POOL_CLARIFY);
         return;
@@ -975,7 +1074,8 @@ serve(async (req) => {
         // 예약시스템 자료는 출처를 붙여, 캠핑장 예약·이용료는 이 자료를 기준으로 답하게 한다
         const content = (d.metadata?.source === 'campingkorea' ? '[출처: 동해시 관광지 통합 예약시스템]\n' : '') + cleanChunk(d.content);
         const url = d.metadata?.url;
-        if (url && !seenUrl.has(url)) {
+        // 홈페이지 첫 화면 주소는 자료에 노출하지 않는다 — 모델이 "바로가기"로 안내하면 첫 화면으로만 간다
+        if (url && !seenUrl.has(url) && !HOME_URL_RE.test(url)) {
           seenUrl.add(url);
           return `${content}\n(안내 페이지: ${url})`;
         }
@@ -985,6 +1085,9 @@ serve(async (req) => {
       const [toolContext, contactDir] = await Promise.all([toolPromise, contactPromise]);
       const contextText = [toolContext, docsContext].filter(Boolean).join('\n\n') || "관련 문서가 없습니다.";
       const contactBlock = contactDir ? `\n\n[공식 문의 전화]\n${contactDir}` : '';
+      const menuBlock = menuMatches.length
+        ? `\n\n[바로가기 메뉴]\n${menuMatches.map((m) => `- ${m.fact}${m.path ? ` 홈페이지 경로: ${m.path}` : ''}`).join('\n')}`
+        : '';
 
       // [C] OpenAI 답변 생성
       // 모드별 규칙: 행정(시설·공지) 질문은 빠짐없이 종합, 여행 질문은 조건에 맞게 추리기 —
@@ -1140,9 +1243,12 @@ ${modeRules}
 - 예약 방법을 안내할 때는 자료에 "예약 홈페이지: URL"이 있으면 반드시 그 주소를 예약 링크로 안내하세요.
   없으면 링크 대신 해당 시설 전화번호를 안내하세요. 시설 소개용 (안내 페이지: URL)를 예약 링크처럼 안내하지 마세요.
 - 신청 방법·세부 일정표처럼 원문을 봐야 하는 내용이면 자료에 적힌 (안내 페이지: URL)을 "👉 자세히 보기: URL" 한 줄로 답변 끝에 붙이세요. 자료에 없는 URL을 만들어내지 마세요.
+- 공단 홈페이지 첫 화면 주소(https://www.dhsisul.org)는 사용자가 공단 홈페이지 주소를 물은 경우가 아니면 링크로 안내하지 마세요.
+- 자료 끝에 [바로가기 메뉴]가 있으면 그 안내 문장을 바탕으로 답하세요. "홈페이지 경로"가 있으면 "열린공단 → 고객참여 → 칭찬합시다"처럼 화살표 경로를 그대로 한 줄로 적으세요.
+  바로가기 버튼은 시스템이 답변 아래에 자동으로 붙이므로, 그 메뉴의 주소(URL)나 게시판의 개별 게시글 링크는 쓰지 말고 "아래 버튼"이라고만 안내하세요. (공단 홈페이지 주소를 물은 경우만 그 주소를 적어도 됩니다)
 
 [안내 자료]
-${contextText}${contactBlock}${freeInfoBlock}`,
+${contextText}${contactBlock}${freeInfoBlock}${menuBlock}`,
           },
           ...history,
           { role: 'user', content: userMessage }
