@@ -1,8 +1,9 @@
 // 되묻기 표 — "시설이 여러 곳인 주제"를 한 곳에서 관리한다 (2026-12, 2차 피드백 3단계).
 //
 // 동작:
-//   1. 질문(원래 질문 + 재작성 질문)에 주제어가 있고 시설 이름이 없으면 검색 전에 되묻는다. 시설 이름은 버튼(quickReplies)으로도 준다.
-//      재작성 질문에는 앞 대화의 시설 이름이 들어가므로, 앞에서 시설을 말했으면 되묻지 않는다.
+//   1. 질문(원래 질문 + 재작성 질문)에 주제어가 있고, 원래 질문과 최근 대화(1시간 안)에 시설 이름이 없으면 검색 전에 되묻는다.
+//      시설 이름은 버튼(quickReplies)으로도 준다. 앞에서 시설을 말했으면 되묻지 않는다.
+//      재작성 질문 속 시설 이름은 판단에 쓰지 않는다(재작성기가 없던 이름을 넣는 일이 있음 — 넣으면 경고 로그만).
 //   2. 직전 챗봇 답변이 이 표의 되묻기 문구이고(1시간 안 — "(N시간 전 대화)" 표시가 붙으면 새 질문), 사용자가
 //      - 선택지를 말하면(버튼·"추암이요"·번호) → 검색 질문 = 고른 시설 이름 + 되묻기 직전 사용자 질문 (LLM 재작성에 맡기지 않음)
 //      - 선택지가 아니고 모른다/둘 다/"응"/같은 주제를 다시 물으면 → 다시 묻지 않고 시설별로 나눠 짧게 답한다
@@ -111,9 +112,10 @@ export const BUS_CLARIFY_HEAD = '어떤 버스의 시간·요금을 찾으시나
 // 도착지 버튼 후보 — 실제 버튼은 TAGO 고속버스 조회로 '동해 출발 운행이 확인된' 곳만 쓴다(index.ts verifiedBusDestinations)
 export const BUS_DEST_CANDIDATES = ['동서울', '서울경부', '센트럴시티', '강릉', '원주', '부산'];
 export const CITY_BUS_LABEL = '시내버스';
-/** 버스인데 시내·시외·고속 구분도 도착지도 없으면 되묻는다 (기차·열차 질문은 기존 도착지 되묻기) */
-export function busNeedsClarify(text: string, arr: unknown): boolean {
-  return /버스/.test(text) && !/시내|시외|고속|마을|기차|열차|KTX|ktx|철도/.test(text) && !arr;
+/** 버스인데 시내·시외·고속 구분도 도착지도 없으면 되묻는다 (기차·열차 질문은 기존 도착지 되묻기)
+ *  askText: 원래+재작성 질문(주제어 '버스'), namedText: 원래 질문+최근 대화(구분어 — clarifyInputs 참고) */
+export function busNeedsClarify(askText: string, arr: unknown, namedText: string = askText): boolean {
+  return /버스/.test(askText) && !/시내|시외|고속|마을|기차|열차|KTX|ktx|철도/.test(namedText) && !arr;
 }
 export function busClarify(dests: string[]): { text: string; quickReplies: QuickReply[] } {
   const destLine = dests.length
@@ -134,6 +136,7 @@ export const COMPLAINT_FACILITIES = [
 ];
 // 불편신고 질문에 이미 시설 이름이 있다고 보는 말
 const COMPLAINT_NAMED = /망상|무릉|추암|천곡|동굴|해오름|복지회관|국민체육센터|종합경기장|웰빙|터미널|파크골프|수영장|테니스장|캠핑장|헬스장|체육관|사격장|컨벤션|한옥/;
+// text: 원래 질문 + 최근 대화(clarifyInputs 의 namedText)
 export const complaintNeedsClarify = (text: string) => !COMPLAINT_NAMED.test(text);
 
 // ─── 공통 ───
@@ -142,13 +145,47 @@ export const toQuickReplies = (labels: string[]): QuickReply[] =>
 
 export const topicQuickReplies = (t: ClarifyTopic) => toQuickReplies(t.options.map((o) => o.label));
 
-/** 되묻기가 필요한 주제 (없으면 null). skipIds: 이번 차례에 다시 묻지 않을 주제 */
-export function clarifyTopicFor(text: string, skipIds: Set<string> = new Set()): ClarifyTopic | null {
+/**
+ * 되묻기가 필요한 주제 (없으면 null). skipIds: 이번 차례에 다시 묻지 않을 주제
+ *   askText  : 주제어(ask·also)를 보는 글 = 원래 질문 + 재작성 질문 (앞 대화의 주제를 이어받을 수 있게)
+ *   namedText: "시설 이름이 이미 있다"(named)·"모두/둘 다"(skip)를 보는 글 = 원래 질문 + 최근 대화(1시간 안)만.
+ *              재작성 질문은 보지 않는다 — 재작성기가 앞 대화에 없던 시설 이름을 넣어 되묻기가 빠진 일이 있었다
+ *              (2026-12-28 19:45 운영, "캠핑장 다자녀 할인" → 재작성 질문에 망상오토캠핑리조트). clarifyInputs 로 만든다.
+ */
+export function clarifyTopicFor(askText: string, skipIds: Set<string> = new Set(), namedText: string = askText): ClarifyTopic | null {
   for (const t of TOPICS) {
     if (skipIds.has(t.id)) continue;
-    if (t.ask.test(text) && (!t.also || t.also.test(text)) && !t.named.test(text) && !(t.skip?.test(text))) return t;
+    if (t.ask.test(askText) && (!t.also || t.also.test(askText)) && !t.named.test(namedText) && !(t.skip?.test(namedText))) return t;
   }
   return null;
+}
+
+type HistoryRow = { role: string; content: string };
+
+/**
+ * 최근 대화(1시간 안 = "(N시간 전 대화)" 표시가 없는 행 — 되묻기 이어받기와 같은 기준)의 글.
+ * withClarify=false 면 되묻기 답변은 뺀다(선택지로 모든 시설 이름을 늘어놓아 "이미 시설을 말함"으로 읽히므로).
+ */
+export function recentContext(history: HistoryRow[], withClarify = false): string {
+  return history
+    .filter((h) => !AGED_RE.test(String(h.content ?? '')))
+    .filter((h) => withClarify || h.role !== 'assistant' || !isClarifyAnswer(h.content))
+    .map((h) => String(h.content ?? ''))
+    .join('\n');
+}
+
+/** 되묻기 판단에 넣을 두 글 (clarifyTopicFor·busNeedsClarify·complaintNeedsClarify 공통) */
+export function clarifyInputs(userMessage: string, searchQuery: string, history: HistoryRow[]) {
+  return { askText: `${userMessage} ${searchQuery}`, namedText: `${userMessage}\n${recentContext(history)}` };
+}
+
+// 시설 이름 — 재작성 질문에 새로 들어온 이름을 찾을 때 쓴다(일반 명사 '수영장·캠핑장' 등은 넣지 않음)
+const FACILITY_NAME_RE = /망상|무릉|힐링|추암|캐라반|카라반|한옥|캐빈|글램핑|복지회관|근로자종합|해오름|웰빙|종합경기장|삼화|천곡|국민체육센터|터미널|사격장|컨벤션/g;
+
+/** 재작성 질문에만 있고 원래 질문·최근 대화(되묻기 답변 포함)에는 없는 시설 이름 — 경고 로그용(검색 질문은 바꾸지 않음) */
+export function introducedFacilityNames(searchQuery: string, userMessage: string, history: HistoryRow[]): string[] {
+  const context = `${userMessage}\n${recentContext(history, true)}`;
+  return [...new Set(searchQuery.match(FACILITY_NAME_RE) ?? [])].filter((n) => !context.includes(n));
 }
 
 // 되묻기 뒤 "모르겠어요/둘 다/응" → 시설별로 나눠 답하기
