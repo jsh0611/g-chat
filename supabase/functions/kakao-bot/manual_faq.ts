@@ -8,9 +8,15 @@
 // '관련' 기준 (관련 없는 FAQ가 끼어들지 않게 둘 다 만족해야 한다):
 //   ① 주제: 검색 키워드 중 일반어(요금·예약·할인 등)도, 장소·시설 이름도 아닌 단어가 FAQ 제목([시설] 질문)에 있다.
 //      예) '다자녀' '태풍' 'GG파크' '음식' '휴관일' — '무릉힐링캠핑장'만 겹치는 질문(입실 시간 등)엔 붙지 않는다.
-//   ② 장소: 질문에 장소 이름이 있으면 그중 하나가 FAQ 본문(제목·답변)에 있다. 장소 이름이 없으면 통과.
-//      예) "망상 캠핑장 다자녀 할인" → 망상이 본문("망상오토캠핑리조트는 … 없습니다")에 있어 붙는다.
-//          "해오름 다자녀 할인" → 해오름이 본문에 없어 무릉·추암 다자녀 FAQ는 붙지 않는다.
+//   ② 장소 (2026-12-28 4단계 보강 — "해오름 수영장 오리발"에 복지회관 오리발 FAQ가 붙던 문제):
+//      - 질문에 특정 시설 이름(해오름·복지회관·웰빙레포츠·망상·망상제2·무릉·추암·천곡 등)이 있으면
+//        FAQ의 시설 칸("[시설] 질문"의 [시설])에 같은 시설 이름이 있을 때만 붙는다. 답변 본문에 나오는 것만으로는 안 붙는다.
+//        망상과 망상제2는 다른 시설로 본다.
+//      - 수영장·테니스장·파크골프장 같은 일반 시설 종류는 특정 시설 이름이 질문에 없을 때만 본다(FAQ 본문에 있으면 통과).
+//      - 장소 이름이 하나도 없으면 통과.
+//      예) "추암 다자녀 할인" → 시설 칸 "무릉힐링캠핑장·추암오토캠핑장"에 추암 → 붙는다.
+//          "해오름 수영장 오리발" → 시설 칸 "근로자종합복지회관(복지회관) 수영장"에 해오름 없음 → 안 붙는다('수영장'만 겹침).
+//          "해오름 테니스장 요금" → 시설 칸 "동해웰빙레포츠타운 테니스장"에 해오름 없음 → 안 붙는다.
 //   최대 MAX_FORCED 개, 검색 순위가 높은 것부터.
 
 export const MANUAL_SOURCE = 'manual_faq';
@@ -41,6 +47,13 @@ export const PLACE_RE = /망상 ?제 ?2|제2오토캠핑장|망상|무릉|추암
 
 const places = (text: string) => [...new Set(text.match(PLACE_RE) ?? [])];
 
+// 일반 시설 종류 — 이것만 겹치는 것은 장소 일치로 보지 않는다 (특정 시설 이름이 질문에 없을 때만 쓴다)
+const GENERIC_PLACE_RE = /^(수영장|헬스장|테니스장|축구장|풋살|족구장|파크골프|하키장|사격장|탁구장)$/;
+// 같은 시설의 다른 표기를 하나로 ('망상 제2'·'망상제2'·'제2오토캠핑장' → '망상제2')
+const placeKey = (p: string) => (/제 ?2/.test(p) ? '망상제2' : p);
+/** 특정 시설 이름(일반 시설 종류 제외), 표기 통일 */
+const specificPlaces = (text: string) => [...new Set(places(text).filter((p) => !GENERIC_PLACE_RE.test(p)).map(placeKey))];
+
 /** FAQ 제목 "[시설] 질문" 의 시설 부분을 이름 조각으로 (예: '무릉힐링캠핑장·추암오토캠핑장' → 두 이름) */
 function facilityTokens(title: string): string[] {
   const m = title.match(/^\[([^\]]+)\]/);
@@ -60,8 +73,13 @@ export function isRelevantFaq(d: Doc, keywords: string[], question: string): boo
     return title.includes(w);
   });
   if (!topic) return false;
-  const qPlaces = places(question);
-  return qPlaces.length === 0 || qPlaces.some((p) => d.content.includes(p) || title.includes(p));
+  const qSpecific = specificPlaces(question);
+  if (qSpecific.length) {
+    const facPlaces = specificPlaces(title.match(/^\[([^\]]+)\]/)?.[1] ?? '');
+    return qSpecific.some((p) => facPlaces.includes(p));
+  }
+  const qGeneric = places(question).filter((p) => GENERIC_PLACE_RE.test(p));
+  return qGeneric.length === 0 || qGeneric.some((p) => d.content.includes(p) || title.includes(p));
 }
 
 /**
