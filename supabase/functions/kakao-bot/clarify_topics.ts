@@ -1,10 +1,10 @@
 // 되묻기 표 — "시설이 여러 곳인 주제"를 한 곳에서 관리한다 (2026-12, 2차 피드백 3단계).
 //
 // 동작:
-//   1. 질문(원래 질문 + 재작성 질문)에 주제어가 있고, 원래 질문과 최근 대화(1시간 안)에 시설 이름이 없으면 검색 전에 되묻는다.
+//   1. 질문(원래 질문 + 재작성 질문)에 주제어가 있고, 원래 질문과 최근 대화(이번 세션)에 시설 이름이 없으면 검색 전에 되묻는다.
 //      시설 이름은 버튼(quickReplies)으로도 준다. 앞에서 시설을 말했으면 되묻지 않는다.
 //      재작성 질문 속 시설 이름은 판단에 쓰지 않는다(재작성기가 없던 이름을 넣는 일이 있음 — 넣으면 경고 로그만).
-//   2. 직전 챗봇 답변이 이 표의 되묻기 문구이고(1시간 안 — "(N시간 전 대화)" 표시가 붙으면 새 질문), 사용자가
+//   2. 직전 챗봇 답변이 이 표의 되묻기 문구이고(이번 세션 안 — 30분 넘게 지났으면 history 에 없어 새 질문), 사용자가
 //      - 선택지를 말하면(버튼·"추암이요"·번호) → 검색 질문 = 고른 시설 이름 + 되묻기 직전 사용자 질문 (LLM 재작성에 맡기지 않음)
 //      - 선택지가 아니고 모른다/둘 다/"응"/같은 주제를 다시 물으면 → 다시 묻지 않고 시설별로 나눠 짧게 답한다
 //      - 그 밖의 새 질문이면 → 그 질문에 답한다(같은 주제를 이번에 다시 되묻지 않음)
@@ -159,7 +159,7 @@ export const topicQuickReplies = (t: ClarifyTopic) => toQuickReplies(t.options.m
 /**
  * 되묻기가 필요한 주제 (없으면 null). skipIds: 이번 차례에 다시 묻지 않을 주제
  *   askText  : 주제어(ask·also)를 보는 글 = 원래 질문 + 재작성 질문 (앞 대화의 주제를 이어받을 수 있게)
- *   namedText: "시설 이름이 이미 있다"(named)·"모두/둘 다"(skip)를 보는 글 = 원래 질문 + 최근 대화(1시간 안)만.
+ *   namedText: "시설 이름이 이미 있다"(named)·"모두/둘 다"(skip)를 보는 글 = 원래 질문 + 최근 대화(이번 세션)만.
  *              재작성 질문은 보지 않는다 — 재작성기가 앞 대화에 없던 시설 이름을 넣어 되묻기가 빠진 일이 있었다
  *              (2026-12-28 19:45 운영, "캠핑장 다자녀 할인" → 재작성 질문에 망상오토캠핑리조트). clarifyInputs 로 만든다.
  */
@@ -186,7 +186,8 @@ const onlyOne = (groups: RegExp[], text: string) => groups.filter((g) => g.test(
 type HistoryRow = { role: string; content: string };
 
 /**
- * 최근 대화(1시간 안 = "(N시간 전 대화)" 표시가 없는 행 — 되묻기 이어받기와 같은 기준)의 글.
+ * 최근 대화의 글 (이번 세션 — session.ts: 직전 대화와 30분 넘게 떨어진 앞 대화는 history 에 없다).
+ * "(N시간 전 대화)" 표시 행을 빼는 검사는 예전 형식 대비 방어용으로 남겨 둔다.
  * withClarify=false 면 되묻기 답변은 뺀다(선택지로 모든 시설 이름을 늘어놓아 "이미 시설을 말함"으로 읽히므로).
  */
 export function recentContext(history: HistoryRow[], withClarify = false): string {
@@ -198,7 +199,7 @@ export function recentContext(history: HistoryRow[], withClarify = false): strin
 }
 
 /** 되묻기 판단에 넣을 글 (clarifyTopicFor·busNeedsClarify·complaintNeedsClarify 공통)
- *  askText: 주제어용(원래+재작성 질문) / namedCtx: 시설 이름용(원래 질문+최근 사용자 발화, 최근 챗봇 답변 — 1시간 안, 되묻기 답변 제외) */
+ *  askText: 주제어용(원래+재작성 질문) / namedCtx: 시설 이름용(원래 질문+최근 사용자 발화, 최근 챗봇 답변 — 이번 세션, 되묻기 답변 제외) */
 export function clarifyInputs(userMessage: string, searchQuery: string, history: HistoryRow[]): { askText: string; namedCtx: NamedContext } {
   const recent = history.filter((h) => !AGED_RE.test(String(h.content ?? '')));
   const userText = [userMessage, ...recent.filter((h) => h.role === 'user').map((h) => String(h.content ?? ''))].join('\n');
@@ -225,8 +226,9 @@ export type FollowUp =
   | { kind: 'other'; topicId: string };
 
 /**
- * 직전 챗봇 답변(history 의 content — 1시간이 지났으면 "(N시간 전 대화) " 표시가 앞에 붙어 있다)이
- * 이 표의 되묻기면, 이번 사용자 발화를 어떻게 이어받을지 돌려준다. 되묻기가 아니거나 1시간이 지났으면 null.
+ * 직전 챗봇 답변(history 의 content (이번 세션 — session.ts: 직전 대화와 30분 넘게 떨어진 앞 대화는 history 에 없다))이
+ * 이 표의 되묻기면, 이번 사용자 발화를 어떻게 이어받을지 돌려준다. 되묻기가 아니면 null.
+ * "(N시간 전 대화)" 표시가 붙은 답변을 null 로 보는 검사는 예전 형식 대비 방어용으로 남겨 둔다.
  */
 export const AGED_RE = /^\(\d+(시간|일) 전 대화\)\s*/;
 
@@ -236,7 +238,7 @@ export function isClarifyAnswer(answer: string | undefined): boolean {
   return TOPICS.some((t) => a.startsWith(t.text.split('\n')[0])) || a.startsWith(BUS_CLARIFY_HEAD) || a.includes(COMPLAINT_ASK_HEAD);
 }
 
-/** 1시간 지난 되묻기인가 — 이어받지 않고, 재작성·답변 맥락에서도 그 문답을 뺀다(새 질문으로) */
+/** "(N시간 전 대화)" 표시가 붙은 되묻기인가 — 예전 형식 대비 방어용(지금은 session.ts 가 30분 지난 대화를 아예 읽지 않는다) */
 export const isStaleClarify = (answer: string | undefined) => AGED_RE.test(String(answer ?? '')) && isClarifyAnswer(answer);
 
 export function parseFollowUp(lastAnswer: string | undefined, userMessage: string): FollowUp | null {

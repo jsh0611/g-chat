@@ -6,10 +6,11 @@ import { handleFeedbackRequest, isFeedbackRequest, ratingQuickReplies, supabaseF
 import { isManualFaq, manualSourceLabel, pickManualFaqs } from "./manual_faq.ts"
 import {
   BUS_DEST_CANDIDATES, COMPLAINT_ASK, COMPLAINT_FACILITIES, busClarify, busNeedsClarify, clarifyTopicFor,
-  clarifyInputs, complaintNeedsClarify, followUpQuery, introducedFacilityNames, TOPICS, isStaleClarify, parseFollowUp,
+  clarifyInputs, complaintNeedsClarify, followUpQuery, introducedFacilityNames, TOPICS, parseFollowUp,
   toQuickReplies, topicQuickReplies,
   type FollowUp, type QuickReply,
 } from "./clarify_topics.ts"
+import { currentSession, isResetCommand, RESET_REPLY, resetResponseBody } from "./session.ts"
 
 // 만족도 평가 블록 ID(오픈빌더) — 없으면 평가 버튼을 붙이지 않는다(지금과 똑같이 동작)
 const FEEDBACK_BLOCK_ID = Deno.env.get('FEEDBACK_BLOCK_ID') || undefined;
@@ -257,8 +258,7 @@ const ACCEPT_CLARIFY = '네! 어떤 내용이 더 궁금하신가요? 시설 이
 // 직전 챗봇 답변의 마지막 문장(링크 줄 제외)이 질문으로 끝났는지
 function endsWithQuestion(answer: string | undefined): boolean {
   if (!answer) return false;
-  // 1시간 넘게 지난 대화("(N시간 전 대화)" 라벨)의 질문에는 이어서 수락한 것으로 보지 않는다
-  if (/^\(\d+(시간|일) 전 대화\)/.test(answer)) return false;
+  // 30분 넘게 지난 대화의 질문은 history(이번 세션)에 없으므로 이어서 수락한 것으로 보지 않는다 (session.ts)
   const lines = answer.split('\n').map((l) => l.trim()).filter((l) => l && !/https?:\/\//.test(l));
   return /[?？]/.test(lines.at(-1) ?? '');
 }
@@ -478,6 +478,23 @@ serve(async (req) => {
   const callbackUrl = payload.userRequest?.callbackUrl; // 카카오톡 콜백 주소
   const userId = payload.userRequest?.user?.id ?? 'anonymous'; // 대화 맥락 구분용 사용자 ID
 
+  // 1-2. "처음으로"·"새로 시작"·"대화 초기화"만 보내면 바로 새 대화 (session.ts) — LLM·useCallback·평가 버튼 없이 바로 응답.
+  //      그 문답을 대화 기록에 남겨 세션 경계로 쓴다(다음 질문은 이 행 뒤의 대화만 읽음). 저장이 실패해도 응답은 보낸다.
+  if (isResetCommand(userMessage)) {
+    try {
+      const supabase = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '');
+      const { error } = await supabase.from('conversations').insert([
+        { user_id: userId, role: 'user', content: userMessage },
+        { user_id: userId, role: 'assistant', content: RESET_REPLY },
+      ]);
+      if (error) console.error('초기화 기록 저장 실패:', error.message);
+    } catch (e: any) {
+      console.error('초기화 기록 저장 실패:', e?.message);
+    }
+    console.log('대화 초기화 명령 → 새 대화');
+    return new Response(JSON.stringify(resetResponseBody()), { headers: { "Content-Type": "application/json" } });
+  }
+
   // 2. 백그라운드에서 실행될 RAG + LLM 로직 (await 없이 실행됨)
   const processRagAndRespond = async () => {
     try {
@@ -487,36 +504,16 @@ serve(async (req) => {
       );
       const openai = llm;
 
-      // [A-0] 이 사용자의 최근 대화 기록을 먼저 불러온다 (질문 재작성 + 답변 생성에 사용)
+      // [A-0] 이 사용자의 최근 대화 기록을 먼저 불러온다 (질문 재작성 + 답변 생성에 사용) — 기록은 지우지 않고 읽을 때 세션만 고른다
       const { data: historyRows } = await supabase
         .from('conversations')
         .select('role, content, created_at')
         .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(12); // 최근 12행(6문답) — 여행 조건(인원·일정) 같은 정보가 일찍 밀려나지 않게
-      // 오래된 대화가 현재 질문에 과도하게 영향 주지 않도록 각 메시지에 시점 라벨을 붙인다
-      // (어제 대화 주제가 오늘 인사에 이어져 나오는 문제 방지 — 최근 1시간 내 대화는 라벨 생략)
-      const ageLabel = (ts: string) => {
-        const mins = (Date.now() - new Date(ts).getTime()) / 60000;
-        if (!isFinite(mins) || mins < 60) return '';
-        if (mins < 1440) return `${Math.round(mins / 60)}시간 전`;
-        return `${Math.round(mins / 1440)}일 전`;
-      };
-      // 최신순으로 받아왔으므로 시간순으로 뒤집는다
-      const history = (historyRows ?? [])
-        .reverse()
-        .map((h: any) => {
-          const label = ageLabel(h.created_at);
-          return { role: h.role, content: label ? `(${label} 대화) ${h.content}` : h.content };
-        });
-      // 1시간 지난 되묻기(clarify_topics.ts)는 새 질문으로: 그 되묻기 문답(마지막 사용자·챗봇 행)을 맥락에서 뺀다.
-      // (빼지 않으면 재작성기가 "(2시간 전 대화)" 되묻기를 보고 "추암이요"를 옛 질문에 이어 붙인다)
-      const lastAssistantIdx = history.findLastIndex((h: any) => h.role === 'assistant');
-      if (lastAssistantIdx >= 0 && isStaleClarify(history[lastAssistantIdx].content)) {
-        const lastUserIdx = history.findLastIndex((h: any) => h.role === 'user');
-        for (const i of [lastAssistantIdx, lastUserIdx].filter((i) => i >= 0).sort((a, b) => b - a)) history.splice(i, 1);
-        console.log('1시간 지난 되묻기 → 새 질문으로 (되묻기 문답을 맥락에서 뺌)');
-      }
+      // 이번 세션의 대화만 쓴다 (session.ts): 직전 대화와 30분 넘게 떨어진 앞 대화, 초기화 기록 앞의 대화는 읽지 않는다.
+      // (어제 대화 주제가 오늘 인사에 이어져 나오거나, 오래된 되묻기·제안을 "추암이요"·"응"이 이어받는 문제 방지)
+      const history = currentSession(historyRows ?? []);
 
       // [A-1] 대화 맥락 기반 질문 재작성: "거기 몇 명 모집해요?" 같은 대명사 질문을
       // 독립적인 검색 질문으로 바꿔야 벡터 검색이 올바른 문서를 찾는다
@@ -543,7 +540,6 @@ serve(async (req) => {
 - 사용자가 묻지 않은 숫자·사실을 추가하지 마세요.
 - 질문이 이미 독립적으로 이해 가능하면 그대로 출력하세요.
 - 마지막 발화가 인사말("ㅎㅇ", "안녕" 등)·감사·잡담이면 절대 질문으로 만들지 말고 입력 그대로 출력하세요.
-- "(N시간 전 대화)"/"(N일 전 대화)" 표시가 붙은 오래된 대화의 주제는, 마지막 질문이 명시적으로 이어갈 때만 반영하세요.
 - 교통편 질문이면 이전 대화에 나온 출발지·도착지·날짜를 빠뜨리지 말고 문장에 포함하세요. 예: 챗봇이 도착지를 묻고 사용자가 "동서울"이라 답하면 → "동해에서 동서울 가는 버스는 몇 시에 있나요?"
 - 챗봇이 어느 시설(수영장, 리조트 안의 시설·객실, 회의실 등)인지 되물었고 사용자가 시설 이름이나 번호로 답하면, 그 직전 사용자 질문에 고른 시설 이름을 넣어 재작성하세요. 번호로 답하면 챗봇이 보여준 목록에서 그 번호의 시설 이름으로 바꾸세요.
   예: 사용자 "수영장 몇 시까지 해요?" → 챗봇이 어느 수영장인지 되물음 → 사용자 "해오름" → "해오름스포츠센터 수영장은 몇 시까지 운영하나요?"
@@ -561,12 +557,11 @@ serve(async (req) => {
         searchQuery = rewriteRes.choices[0].message.content?.trim() || userMessage;
       }
 
-      // [A-1a] 되묻기 이어받기 (clarify_topics.ts) — 직전 챗봇 답변이 되묻기였고 1시간 안이면,
+      // [A-1a] 되묻기 이어받기 (clarify_topics.ts) — 직전 챗봇 답변(이번 세션 = 30분 안)이 되묻기였으면,
       // 고른 시설 + 되묻기 직전 질문으로 검색 질문을 코드가 만든다(재작성기에 맡기지 않음).
       // 시설을 고르지 않았으면 다시 묻지 않는다(split: 시설별로 나눠 답 / other: 새 질문으로 답).
       const lastAssistant = history.filter((h: any) => h.role === 'assistant').at(-1)?.content;
-      const prevQuestion = String(history.filter((h: any) => h.role === 'user').at(-1)?.content ?? '')
-        .replace(/^\(\d+(시간|일) 전 대화\)\s*/, '');
+      const prevQuestion = String(history.filter((h: any) => h.role === 'user').at(-1)?.content ?? '');
       const followUp: FollowUp | null = parseFollowUp(lastAssistant, userMessage);
       // 되묻기는 한 번만: 시설을 골랐거나(pick) 나눠 답하기(split)면 어떤 주제도 다시 묻지 않는다
       // (예: 불편사항 → "테니스장이요" 를 테니스장 되묻기로 또 묻지 않게). 새 질문(other)이면 같은 주제만 건너뛴다.
@@ -577,7 +572,7 @@ serve(async (req) => {
         if (q) searchQuery = q;
         console.log(`되묻기 이어받기: ${followUp.topicId}/${followUp.kind}${followUp.kind === 'pick' ? `(${followUp.name})` : ''} → ${searchQuery}`);
       }
-      // 되묻기 판단 글: 주제어는 원래+재작성 질문, "시설 이름이 이미 있다"는 원래 질문+최근 대화(1시간 안)만 본다 (clarify_topics.ts clarifyInputs)
+      // 되묻기 판단 글: 주제어는 원래+재작성 질문, "시설 이름이 이미 있다"는 원래 질문+최근 대화(이번 세션)만 본다 (clarify_topics.ts clarifyInputs)
       // 최근 챗봇 답변은 그 주제의 시설이 한 곳만 나왔을 때만 "정해짐"으로 본다(여러 곳 나열 뒤엔 되묻는다)
       const { askText: clarifyAskText, namedCtx: clarifyNamedCtx } = clarifyInputs(userMessage, searchQuery, history);
       // 재작성기가 원래 질문·최근 대화에 없던 시설 이름을 넣었으면 기록만 한다(검색 질문은 그대로 — 빈도 보고 나중에 결정)
@@ -734,7 +729,7 @@ serve(async (req) => {
               // 검색 없이 답하는 분기라 시설 정보(시간·요금 등)는 절대 새로 말하지 않는다.
               content: `당신은 동해시시설관리공단 안내 챗봇입니다. 사용자의 인사·감사·잡담에 실제 상담원처럼 따뜻하고 자연스럽게 2~3문장으로 응답하세요.
 - 사용자의 말에 먼저 공감하거나 반응하세요. 예) "고마워" → "도움이 됐다니 다행이에요! 수영 즐겁게 하세요." / "오늘 날씨 좋다" → "그러게요, 이런 날엔 바닷가 산책하기 딱 좋겠어요."
-- 표시가 없는 최근 대화의 흐름에는 자연스럽게 이어서 반응해도 좋습니다. "(N시간 전 대화)"/"(N일 전 대화)" 표시가 붙은 오래된 대화는 꺼내지 마세요.
+- 최근 대화의 흐름에는 자연스럽게 이어서 반응해도 좋습니다.
 - 이전 답변의 시간·요금·연락처 같은 정보를 다시 나열하지 말고, 새로운 시설 정보나 사실도 말하지 마세요(이 응답은 자료 확인 없이 하는 것이라 틀릴 수 있습니다).
 - 대화가 끊기지 않게, 마지막에 공단 시설 이용·프로그램·공지나 동해 여행에 대해 더 궁금한 게 있는지 가볍게 물어봐도 좋습니다. 매번 같은 문장을 반복하지 마세요.
 - 정치·종교 등 공단 안내와 무관한 주제로 길게 대화를 이어가지 말고 정중하게 시설·여행 안내로 화제를 돌리세요.
@@ -753,7 +748,7 @@ serve(async (req) => {
 
       // [A-1b] 수영장 질문인데 어느 시설인지 없으면 검색 전에 되묻는다 (2026-11-10 요청)
       // 공단 수영장은 근로자종합복지회관·해오름스포츠센터 두 곳 — 시설마다 시간·요금·강습이 달라 섞어 답하면 틀린다.
-      // 앞서(1시간 안) 시설을 말했으면 되묻지 않는다 — 원래 질문+최근 대화로 판단(재작성 질문은 주제어만 본다).
+      // 앞서(이번 세션 안) 시설을 말했으면 되묻지 않는다 — 원래 질문+최근 대화로 판단(재작성 질문은 주제어만 본다).
       // 사용자가 시설명으로 답하면 재작성기가 직전 질문과 합쳐 "해오름스포츠센터 수영장 …?" 으로 만든다.
       // 2026-12: 수영장 전용 규칙을 clarify_topics.ts 표(수영장·캠핑장·테니스장·파크골프장)로 일반화 — 수영장 조건·문구는 그대로.
       // 되묻을 때 시설 이름 버튼(quickReplies)을 함께 주고, 평가 버튼은 붙이지 않는다. 이어받기 직후엔 같은 주제를 다시 묻지 않는다.
@@ -1234,8 +1229,6 @@ serve(async (req) => {
 ${modeRules}
 반드시 한국어로 답변하세요. 단, 사용자가 명시적으로 번역이나 다른 언어를 요청하면 그 요청을 따르세요.
 이전 대화 맥락을 고려해 자연스럽게 이어서 답변하되, 직전 답변에서 이미 알려준 정보는 다시 나열하지 말고 새로 물어본 것에 집중하세요.
-이전 대화 앞의 "(N시간 전 대화)"/"(N일 전 대화)" 표시는 시점 정보입니다. 오래된 대화는 현재 질문과
-직접 관련될 때만 참고하고, 이 표시를 답변에 그대로 쓰지 마세요.
 이전 대화에서 "정보가 없다"고 답했더라도 그 판단을 따라가지 마세요. 답변 가능 여부는 매번
 현재 [안내 자료]만 보고 새로 판단하고, 자료에 관련 정보가 있으면 반드시 그 정보로 답하세요.
 
