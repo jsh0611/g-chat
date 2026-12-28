@@ -13,7 +13,8 @@
 // 되묻기 문구의 마지막 줄은 물음표로 끝나지 않게 둔다 — "응" 이어가기(endsWithQuestion)가 되묻기를 제안으로 보지 않게.
 // 되묻기 문구에는 전화번호를 넣지 않는다(부서 확인 중인 번호가 있다).
 
-export type ClarifyOption = { label: string; name: string; alias: RegExp };
+// mention: 챗봇 답변에서 이 시설을 말했다고 보는 말 — 챗봇 답변은 그 주제의 시설이 한 곳만 나왔을 때만 "시설이 정해졌다"로 본다
+export type ClarifyOption = { label: string; name: string; alias: RegExp; mention: RegExp };
 export type ClarifyTopic = {
   id: string;
   ask: RegExp;          // 주제어
@@ -45,8 +46,8 @@ export const TOPICS: ClarifyTopic[] = [
     skip: /해수욕장|바다|해변|둘 ?다|두 ?곳|모두|전부|각각/,
     text: POOL_CLARIFY,
     options: [
-      { label: '복지회관 수영장', name: '근로자종합복지회관 수영장', alias: /복지회관|근로자|천곡|^\s*1\s*(번|번이요)?\s*$/ },
-      { label: '해오름 수영장', name: '해오름스포츠센터 수영장', alias: /해오름|구미|^\s*2\s*(번|번이요)?\s*$/ },
+      { label: '복지회관 수영장', name: '근로자종합복지회관 수영장', alias: /복지회관|근로자|천곡|^\s*1\s*(번|번이요)?\s*$/, mention: /복지회관|근로자종합/ },
+      { label: '해오름 수영장', name: '해오름스포츠센터 수영장', alias: /해오름|구미|^\s*2\s*(번|번이요)?\s*$/, mention: /해오름/ },
     ],
   },
   {
@@ -66,10 +67,10 @@ export const TOPICS: ClarifyTopic[] = [
 아래 버튼을 누르시거나 캠핑장 이름으로 답해 주시면 바로 안내해 드릴게요.`,
     options: [
       // 제2캠핑장을 먼저 본다 — "망상 제2"에 '망상'도 들어 있다
-      { label: '망상제2오토캠핑장', name: '망상제2오토캠핑장', alias: /제 ?2|두 ?번째|^\s*2\s*(번|번이요)?\s*$/ },
-      { label: '망상오토캠핑리조트', name: '망상오토캠핑리조트', alias: /망상|^\s*1\s*(번|번이요)?\s*$/ },
-      { label: '무릉힐링캠핑장', name: '무릉힐링캠핑장', alias: /무릉|힐링|^\s*3\s*(번|번이요)?\s*$/ },
-      { label: '추암오토캠핑장', name: '추암오토캠핑장', alias: /추암|^\s*4\s*(번|번이요)?\s*$/ },
+      { label: '망상제2오토캠핑장', name: '망상제2오토캠핑장', alias: /제 ?2|두 ?번째|^\s*2\s*(번|번이요)?\s*$/, mention: /망상 ?제 ?2|제 ?2 ?오토캠핑장/ },
+      { label: '망상오토캠핑리조트', name: '망상오토캠핑리조트', alias: /망상|^\s*1\s*(번|번이요)?\s*$/, mention: /망상(?! ?제 ?2)|캐라반|카라반|한옥|캐빈|글램핑/ },
+      { label: '무릉힐링캠핑장', name: '무릉힐링캠핑장', alias: /무릉|힐링|^\s*3\s*(번|번이요)?\s*$/, mention: /무릉|힐링/ },
+      { label: '추암오토캠핑장', name: '추암오토캠핑장', alias: /추암|^\s*4\s*(번|번이요)?\s*$/, mention: /추암/ },
     ],
     note: { 망상제2오토캠핑장: MANGSANG2_NOTE },
   },
@@ -85,8 +86,8 @@ export const TOPICS: ClarifyTopic[] = [
 
 아래 버튼을 누르시거나 시설 이름으로 답해 주시면 바로 안내해 드릴게요.`,
     options: [
-      { label: '웰빙레포츠타운', name: '동해웰빙레포츠타운 테니스장', alias: /웰빙|종합경기장|천곡|^\s*1\s*(번|번이요)?\s*$/ },
-      { label: '해오름스포츠타운', name: '해오름스포츠타운 테니스장', alias: /해오름|구미|^\s*2\s*(번|번이요)?\s*$/ },
+      { label: '웰빙레포츠타운', name: '동해웰빙레포츠타운 테니스장', alias: /웰빙|종합경기장|천곡|^\s*1\s*(번|번이요)?\s*$/, mention: /웰빙|종합경기장/ },
+      { label: '해오름스포츠타운', name: '해오름스포츠타운 테니스장', alias: /해오름|구미|^\s*2\s*(번|번이요)?\s*$/, mention: /해오름/ },
     ],
   },
   {
@@ -101,8 +102,8 @@ export const TOPICS: ClarifyTopic[] = [
 
 아래 버튼을 누르시거나 시설 이름으로 답해 주시면 바로 안내해 드릴게요.`,
     options: [
-      { label: '무릉 파크골프장', name: '동해무릉파크골프장', alias: /무릉|삼화|^\s*1\s*(번|번이요)?\s*$/ },
-      { label: '망상 파크골프장', name: '망상 파크골프장', alias: /망상|^\s*2\s*(번|번이요)?\s*$/ },
+      { label: '무릉 파크골프장', name: '동해무릉파크골프장', alias: /무릉|삼화|^\s*1\s*(번|번이요)?\s*$/, mention: /무릉|삼화/ },
+      { label: '망상 파크골프장', name: '망상 파크골프장', alias: /망상|^\s*2\s*(번|번이요)?\s*$/, mention: /망상/ },
     ],
   },
 ];
@@ -114,8 +115,13 @@ export const BUS_DEST_CANDIDATES = ['동서울', '서울경부', '센트럴시�
 export const CITY_BUS_LABEL = '시내버스';
 /** 버스인데 시내·시외·고속 구분도 도착지도 없으면 되묻는다 (기차·열차 질문은 기존 도착지 되묻기)
  *  askText: 원래+재작성 질문(주제어 '버스'), namedText: 원래 질문+최근 대화(구분어 — clarifyInputs 참고) */
-export function busNeedsClarify(askText: string, arr: unknown, namedText: string = askText): boolean {
-  return /버스/.test(askText) && !/시내|시외|고속|마을|기차|열차|KTX|ktx|철도/.test(namedText) && !arr;
+const BUS_KIND = /시내|시외|고속|마을|기차|열차|KTX|ktx|철도/;
+// 챗봇 답변에서 버스 종류를 한 가지만 말했는지 볼 때의 구분
+const BUS_KIND_GROUPS = [/시내|마을/, /시외|고속/, /기차|열차|KTX|ktx|철도/];
+export function busNeedsClarify(askText: string, arr: unknown, named: NamedInput = askText): boolean {
+  const n = namedContext(named);
+  const decided = BUS_KIND.test(n.userText) || n.botAnswers.some((a) => onlyOne(BUS_KIND_GROUPS, a));
+  return /버스/.test(askText) && !decided && !arr;
 }
 export function busClarify(dests: string[]): { text: string; quickReplies: QuickReply[] } {
   const destLine = dests.length
@@ -136,8 +142,13 @@ export const COMPLAINT_FACILITIES = [
 ];
 // 불편신고 질문에 이미 시설 이름이 있다고 보는 말
 const COMPLAINT_NAMED = /망상|무릉|추암|천곡|동굴|해오름|복지회관|국민체육센터|종합경기장|웰빙|터미널|파크골프|수영장|테니스장|캠핑장|헬스장|체육관|사격장|컨벤션|한옥/;
-// text: 원래 질문 + 최근 대화(clarifyInputs 의 namedText)
-export const complaintNeedsClarify = (text: string) => !COMPLAINT_NAMED.test(text);
+// 챗봇 답변에서 시설을 한 곳만 말했는지 볼 때의 구분(일반 명사 '수영장·캠핑장' 등은 넣지 않음)
+const COMPLAINT_PLACE_GROUPS = [/망상/, /무릉/, /추암/, /천곡|동굴/, /해오름/, /복지회관|근로자종합/, /국민체육센터/, /종합경기장|웰빙/, /터미널/, /사격장/, /컨벤션/];
+// named: 원래 질문 + 최근 대화(clarifyInputs 의 namedCtx). 사용자 말은 시설 이름이 하나라도 있으면, 챗봇 답변은 한 곳만 나왔을 때만 정해진 것으로 본다
+export const complaintNeedsClarify = (named: NamedInput) => {
+  const n = namedContext(named);
+  return !COMPLAINT_NAMED.test(n.userText) && !n.botAnswers.some((a) => onlyOne(COMPLAINT_PLACE_GROUPS, a));
+};
 
 // ─── 공통 ───
 export const toQuickReplies = (labels: string[]): QuickReply[] =>
@@ -152,13 +163,25 @@ export const topicQuickReplies = (t: ClarifyTopic) => toQuickReplies(t.options.m
  *              재작성 질문은 보지 않는다 — 재작성기가 앞 대화에 없던 시설 이름을 넣어 되묻기가 빠진 일이 있었다
  *              (2026-12-28 19:45 운영, "캠핑장 다자녀 할인" → 재작성 질문에 망상오토캠핑리조트). clarifyInputs 로 만든다.
  */
-export function clarifyTopicFor(askText: string, skipIds: Set<string> = new Set(), namedText: string = askText): ClarifyTopic | null {
+export function clarifyTopicFor(askText: string, skipIds: Set<string> = new Set(), named: NamedInput = askText): ClarifyTopic | null {
+  const n = namedContext(named);
   for (const t of TOPICS) {
     if (skipIds.has(t.id)) continue;
-    if (t.ask.test(askText) && (!t.also || t.also.test(askText)) && !t.named.test(namedText) && !(t.skip?.test(namedText))) return t;
+    if (!t.ask.test(askText) || (t.also && !t.also.test(askText))) continue;
+    // 사용자 말: 시설 이름이 하나라도 있으면 정해짐 / 챗봇 답변: 그 주제의 시설이 한 곳만 나왔을 때만 정해짐(여러 곳 나열 뒤엔 되묻는다)
+    const decided = t.named.test(n.userText) || n.botAnswers.some((a) => onlyOne(t.options.map((o) => o.mention), a));
+    // "모두/둘 다"(skip)는 사용자 말로만 본다
+    if (!decided && !(t.skip?.test(n.userText))) return t;
   }
   return null;
 }
+
+/** 시설 이름 판단 글: 사용자 말(원래 질문 + 최근 사용자 발화)과 최근 챗봇 답변(되묻기 답변 제외). 문자열이면 사용자 말로만 본다 */
+export type NamedContext = { userText: string; botAnswers: string[] };
+type NamedInput = NamedContext | string;
+const namedContext = (n: NamedInput): NamedContext => (typeof n === 'string' ? { userText: n, botAnswers: [] } : n);
+/** 이 답변에서 groups 중 정확히 한 가지만 나왔는가 */
+const onlyOne = (groups: RegExp[], text: string) => groups.filter((g) => g.test(text)).length === 1;
 
 type HistoryRow = { role: string; content: string };
 
@@ -174,9 +197,13 @@ export function recentContext(history: HistoryRow[], withClarify = false): strin
     .join('\n');
 }
 
-/** 되묻기 판단에 넣을 두 글 (clarifyTopicFor·busNeedsClarify·complaintNeedsClarify 공통) */
-export function clarifyInputs(userMessage: string, searchQuery: string, history: HistoryRow[]) {
-  return { askText: `${userMessage} ${searchQuery}`, namedText: `${userMessage}\n${recentContext(history)}` };
+/** 되묻기 판단에 넣을 글 (clarifyTopicFor·busNeedsClarify·complaintNeedsClarify 공통)
+ *  askText: 주제어용(원래+재작성 질문) / namedCtx: 시설 이름용(원래 질문+최근 사용자 발화, 최근 챗봇 답변 — 1시간 안, 되묻기 답변 제외) */
+export function clarifyInputs(userMessage: string, searchQuery: string, history: HistoryRow[]): { askText: string; namedCtx: NamedContext } {
+  const recent = history.filter((h) => !AGED_RE.test(String(h.content ?? '')));
+  const userText = [userMessage, ...recent.filter((h) => h.role === 'user').map((h) => String(h.content ?? ''))].join('\n');
+  const botAnswers = recent.filter((h) => h.role === 'assistant' && !isClarifyAnswer(h.content)).map((h) => String(h.content ?? ''));
+  return { askText: `${userMessage} ${searchQuery}`, namedCtx: { userText, botAnswers } };
 }
 
 // 시설 이름 — 재작성 질문에 새로 들어온 이름을 찾을 때 쓴다(일반 명사 '수영장·캠핑장' 등은 넣지 않음)

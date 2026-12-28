@@ -578,7 +578,8 @@ serve(async (req) => {
         console.log(`되묻기 이어받기: ${followUp.topicId}/${followUp.kind}${followUp.kind === 'pick' ? `(${followUp.name})` : ''} → ${searchQuery}`);
       }
       // 되묻기 판단 글: 주제어는 원래+재작성 질문, "시설 이름이 이미 있다"는 원래 질문+최근 대화(1시간 안)만 본다 (clarify_topics.ts clarifyInputs)
-      const { askText: clarifyAskText, namedText: clarifyNamedText } = clarifyInputs(userMessage, searchQuery, history);
+      // 최근 챗봇 답변은 그 주제의 시설이 한 곳만 나왔을 때만 "정해짐"으로 본다(여러 곳 나열 뒤엔 되묻는다)
+      const { askText: clarifyAskText, namedCtx: clarifyNamedCtx } = clarifyInputs(userMessage, searchQuery, history);
       // 재작성기가 원래 질문·최근 대화에 없던 시설 이름을 넣었으면 기록만 한다(검색 질문은 그대로 — 빈도 보고 나중에 결정)
       // 이어받기 질문은 코드가 만든 것이라 보지 않는다. 사용자 발화는 남기지 않고 시설 이름만 남긴다.
       if (!followUp && searchQuery !== userMessage) {
@@ -756,9 +757,9 @@ serve(async (req) => {
       // 사용자가 시설명으로 답하면 재작성기가 직전 질문과 합쳐 "해오름스포츠센터 수영장 …?" 으로 만든다.
       // 2026-12: 수영장 전용 규칙을 clarify_topics.ts 표(수영장·캠핑장·테니스장·파크골프장)로 일반화 — 수영장 조건·문구는 그대로.
       // 되묻을 때 시설 이름 버튼(quickReplies)을 함께 주고, 평가 버튼은 붙이지 않는다. 이어받기 직후엔 같은 주제를 다시 묻지 않는다.
-      // 2026-12-28: 시설 이름 판단은 재작성 질문이 아니라 원래 질문+최근 대화(clarifyNamedText)로 — 재작성기가 없던 이름을 넣어 되묻기가 빠졌다
+      // 2026-12-28: 시설 이름 판단은 재작성 질문이 아니라 원래 질문+최근 대화(clarifyNamedCtx)로 — 재작성기가 없던 이름을 넣어 되묻기가 빠졌다
       // 바로가기 메뉴 질문("수영장 직원분을 칭찬하고 싶어요")은 되묻지 않는다
-      const clarifyTopic = menuMatches.length ? null : clarifyTopicFor(clarifyAskText, skipTopics, clarifyNamedText);
+      const clarifyTopic = menuMatches.length ? null : clarifyTopicFor(clarifyAskText, skipTopics, clarifyNamedCtx);
       if (clarifyTopic) {
         console.log(`의도: ${intent}, 시설 되묻기(${clarifyTopic.id}): ${searchQuery}`);
         await finish(clarifyTopic.text, { quickReplies: topicQuickReplies(clarifyTopic) });
@@ -800,7 +801,7 @@ serve(async (req) => {
         // 방향 판단: 도착지가 동해권이면 출발지가 필수, 아니면 도착지가 필수 (출발지 없으면 동해 가정)
         const toDonghae = ['동해', '묵호'].includes(String(slots.arr ?? ''));
         // 버스인데 시내·시외·고속 구분도 도착지도 없으면 한 번에 묻는다: 시내버스 버튼 + TAGO 로 확인된 도착지 버튼
-        if (!followUp && busNeedsClarify(clarifyAskText, slots.arr, clarifyNamedText)) {
+        if (!followUp && busNeedsClarify(clarifyAskText, slots.arr, clarifyNamedCtx)) {
           const { text, quickReplies } = busClarify(await verifiedBusDestinations(slots.date || todayYmd));
           console.log(`의도: transport(버스 되묻기), 버튼: ${quickReplies.map((q) => q.label).join(',')}`);
           await finish(text, { quickReplies });
@@ -1185,7 +1186,7 @@ serve(async (req) => {
       const contactBlock = contactDir ? `\n\n[공식 문의 전화]\n${contactDir}` : '';
       // 불편사항: 시설 이름이 없으면 신고 경로·버튼을 안내한 답변 끝에 코드가 "어느 시설" 되묻기를 붙인다(clarify_topics.ts)
       const complaintAsk = !followUp && menuMatches.some((m) => m.id === 'complaint') &&
-        complaintNeedsClarify(clarifyNamedText);
+        complaintNeedsClarify(clarifyNamedCtx);
       const menuBlock = (menuMatches.length
         ? `\n\n[바로가기 메뉴]\n${menuMatches.map((m) => `- ${m.fact}${m.path ? ` 홈페이지 경로: ${m.path}` : ''}`).join('\n')}`
         : '') + (complaintAsk
