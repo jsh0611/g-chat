@@ -4,6 +4,11 @@ import OpenAI from "https://esm.sh/openai@4"
 import { HOME_URL, HOME_URL_RE, matchMenuLinks, type MenuLink } from "./menu_links.ts"
 import { handleFeedbackRequest, isFeedbackRequest, ratingQuickReplies, supabaseFeedbackStore } from "./feedback.ts"
 import { isManualFaq, manualSourceLabel, pickManualFaqs } from "./manual_faq.ts"
+import {
+  BUS_DEST_CANDIDATES, COMPLAINT_ASK, COMPLAINT_FACILITIES, busClarify, busNeedsClarify, clarifyTopicFor,
+  complaintNeedsClarify, followUpQuery, TOPICS, isStaleClarify, parseFollowUp, toQuickReplies, topicQuickReplies,
+  type FollowUp, type QuickReply,
+} from "./clarify_topics.ts"
 
 // 만족도 평가 블록 ID(오픈빌더) — 없으면 평가 버튼을 붙이지 않는다(지금과 똑같이 동작)
 const FEEDBACK_BLOCK_ID = Deno.env.get('FEEDBACK_BLOCK_ID') || undefined;
@@ -243,11 +248,7 @@ function stripMarkdown(text: string): string {
 
 // 카카오 simpleText는 말풍선당 1000자, 응답당 출력 3개까지다. 요금·감면을 목록으로 풀어 쓰면
 // 1000자를 넘을 수 있어, 빈 줄(문단) 경계에서 나눠 최대 3개 말풍선으로 보낸다.
-// 수영장 시설 되묻기 — 공단 수영장: 근로자종합복지회관(천곡동), 해오름스포츠센터(구미동)
-const POOL_QUESTION = /수영|아쿠아로빅/;
-const POOL_FACILITY = /복지회관|근로자종합|해오름/;
-// 바다 수영(해수욕장)이나 두 곳 모두를 원하는 질문은 되묻지 않는다
-const POOL_SKIP = /해수욕장|바다|해변|둘 ?다|두 ?곳|모두|전부|각각/;
+// 시설이 여러 곳인 주제의 되묻기(수영장·캠핑장·테니스장·파크골프장·버스·불편사항)는 clarify_topics.ts 표에서 관리한다.
 // 짧은 수락("응", "네", "알려줘")인데 직전 챗봇 답변이 아무것도 묻지 않았으면, 무엇을 원하는지 모르니 되묻는다.
 // 재작성기가 앞 질문을 복원해 같은 주제를 다시 검색하다가 앞 답변과 반대로 "안내하기 어렵다"고 답한 적이 있다(2026-12-15).
 const BARE_ACCEPT = /^\s*(응+|웅|어+|ㅇㅇ+|ㅇㅋ|넹?|네+|예|그래|좋아(요)?|네 좋아요|오케이|ok|okay|알려\s?줘(요)?|알려\s?주세요|부탁해(요)?|그래(주세요|줘)?)\s*[.!~ㅎㅋ^]*\s*$/i;
@@ -261,12 +262,19 @@ function endsWithQuestion(answer: string | undefined): boolean {
   return /[?？]/.test(lines.at(-1) ?? '');
 }
 
-const POOL_CLARIFY = `어느 수영장을 말씀하시는지 알려주시겠어요? 동해시시설관리공단이 운영하는 수영장은 두 곳이에요.
-
-1. 근로자종합복지회관(복지회관) 수영장 — 천곡동
-2. 해오름스포츠센터 수영장 — 구미동
-
-시설 이름으로 답해 주시면 바로 안내해 드릴게요.`;
+// 버스 되묻기 도착지 버튼: 후보 중 TAGO 고속버스 조회로 오늘 동해 출발 운행이 확인된 곳만 (인스턴스·날짜별 캐시)
+// 조회가 실패하거나 3초 안에 안 끝나면 그 버튼은 빼고 "직접 입력"만 안내한다.
+const busDestCache = new Map<string, Promise<string[]>>();
+function verifiedBusDestinations(ymd: string): Promise<string[]> {
+  if (!busDestCache.has(ymd)) {
+    busDestCache.clear();
+    const timeout = new Promise<string>((r) => setTimeout(() => r(''), 3000));
+    busDestCache.set(ymd, Promise.all(BUS_DEST_CANDIDATES.map((d) =>
+      Promise.race([busTimetable('동해', d, ymd).catch(() => ''), timeout]).then((t) => (t ? d : ''))))
+      .then((list) => list.filter(Boolean).slice(0, 4)));
+  }
+  return busDestCache.get(ymd)!;
+}
 
 // 게시일이 지나면 효력이 끝나는 '기간성' 게시판 — 이 글만 최신 우선·연도 표시 대상.
 // FAQ·공단제규정·자료실 등 그 밖의 게시판은 게시일이 오래돼도 현행 정보로 쓴다(2026-11-10 요청).
@@ -427,12 +435,13 @@ function insertBeforeClosingQuestion(answer: string, insert: string): string {
 // 바로가기 메뉴가 매칭된 답변: 메뉴 경로가 빠졌으면 코드가 넣고, 주소표의 주소를 "👉 이름: 주소" 줄로 붙인다
 // (toKakaoOutputs가 이 줄을 버튼으로 바꾸고, 본문이 길어 버튼을 못 달면 이 줄이 본문에 그대로 남는다)
 const normPath = (s: string) => s.replace(/[\s→>›＞\-]/g, '');
-function applyMenuLinks(answer: string, menus: MenuLink[]): string {
-  if (!menus.length) return answer;
+function applyMenuLinks(answer: string, menus: MenuLink[], tail?: string): string {
+  if (!menus.length) return tail ? `${answer.trimEnd()}\n\n${tail}` : answer;
   let out = answer;
   for (const m of menus) {
     if (m.path && !normPath(out).includes(normPath(m.path))) out = insertBeforeClosingQuestion(out, `홈페이지 경로: ${m.path}`);
   }
+  if (tail) out = `${out.trimEnd()}\n\n${tail}`;
   const linkLines = menus.flatMap((m) => m.links).map((l) => `👉 ${l.label}: ${l.url}`);
   return `${out.trimEnd()}\n\n${linkLines.join('\n')}`;
 }
@@ -499,6 +508,14 @@ serve(async (req) => {
           const label = ageLabel(h.created_at);
           return { role: h.role, content: label ? `(${label} 대화) ${h.content}` : h.content };
         });
+      // 1시간 지난 되묻기(clarify_topics.ts)는 새 질문으로: 그 되묻기 문답(마지막 사용자·챗봇 행)을 맥락에서 뺀다.
+      // (빼지 않으면 재작성기가 "(2시간 전 대화)" 되묻기를 보고 "추암이요"를 옛 질문에 이어 붙인다)
+      const lastAssistantIdx = history.findLastIndex((h: any) => h.role === 'assistant');
+      if (lastAssistantIdx >= 0 && isStaleClarify(history[lastAssistantIdx].content)) {
+        const lastUserIdx = history.findLastIndex((h: any) => h.role === 'user');
+        for (const i of [lastAssistantIdx, lastUserIdx].filter((i) => i >= 0).sort((a, b) => b - a)) history.splice(i, 1);
+        console.log('1시간 지난 되묻기 → 새 질문으로 (되묻기 문답을 맥락에서 뺌)');
+      }
 
       // [A-1] 대화 맥락 기반 질문 재작성: "거기 몇 명 모집해요?" 같은 대명사 질문을
       // 독립적인 검색 질문으로 바꿔야 벡터 검색이 올바른 문서를 찾는다
@@ -541,6 +558,23 @@ serve(async (req) => {
           ],
         });
         searchQuery = rewriteRes.choices[0].message.content?.trim() || userMessage;
+      }
+
+      // [A-1a] 되묻기 이어받기 (clarify_topics.ts) — 직전 챗봇 답변이 되묻기였고 1시간 안이면,
+      // 고른 시설 + 되묻기 직전 질문으로 검색 질문을 코드가 만든다(재작성기에 맡기지 않음).
+      // 시설을 고르지 않았으면 다시 묻지 않는다(split: 시설별로 나눠 답 / other: 새 질문으로 답).
+      const lastAssistant = history.filter((h: any) => h.role === 'assistant').at(-1)?.content;
+      const prevQuestion = String(history.filter((h: any) => h.role === 'user').at(-1)?.content ?? '')
+        .replace(/^\(\d+(시간|일) 전 대화\)\s*/, '');
+      const followUp: FollowUp | null = parseFollowUp(lastAssistant, userMessage);
+      // 되묻기는 한 번만: 시설을 골랐거나(pick) 나눠 답하기(split)면 어떤 주제도 다시 묻지 않는다
+      // (예: 불편사항 → "테니스장이요" 를 테니스장 되묻기로 또 묻지 않게). 새 질문(other)이면 같은 주제만 건너뛴다.
+      const skipTopics = new Set<string>(!followUp ? []
+        : followUp.kind === 'other' ? [followUp.topicId] : TOPICS.map((t) => t.id));
+      if (followUp) {
+        const q = followUpQuery(followUp, prevQuestion);
+        if (q) searchQuery = q;
+        console.log(`되묻기 이어받기: ${followUp.topicId}/${followUp.kind}${followUp.kind === 'pick' ? `(${followUp.name})` : ''} → ${searchQuery}`);
       }
 
       // [A] 질문 임베딩 + 검색 키워드 추출 + 의도 분류를 동시에 실행
@@ -639,15 +673,18 @@ serve(async (req) => {
       // 대화 기록에는 주소가 든 원문을 남긴다(이어지는 질문의 재작성·맥락용)
       // rate: 본 답변만 true — 만족도 평가 버튼(quickReplies)을 붙인다. 답변 식별자는 저장된 챗봇 행 id.
       //       FEEDBACK_BLOCK_ID 가 없거나, 저장 실패로 id 가 없거나, 시설 목록을 보여주며 되묻는 답변이면 붙이지 않는다.
-      const finish = async (rawAnswer: string, opts: { rate?: boolean } = {}) => {
-        const answer = applyMenuLinks(guardPromptLeak(rawAnswer), menuMatches);
+      // quickReplies(되묻기 시설 버튼)가 있으면 평가 버튼은 붙이지 않는다 — 한 답변에 함께 붙지 않게.
+      // tail: 메뉴 경로 뒤·바로가기 링크 앞에 넣는 문장(불편사항의 "어느 시설" 되묻기)
+      const finish = async (rawAnswer: string, opts: { rate?: boolean; quickReplies?: QuickReply[]; tail?: string } = {}) => {
+        const answer = applyMenuLinks(guardPromptLeak(rawAnswer), menuMatches, opts.tail);
         const { data: savedRows, error: saveError } = await supabase.from('conversations').insert([
           { user_id: userId, role: 'user', content: userMessage },
           { user_id: userId, role: 'assistant', content: answer },
         ]).select('id, role');
         if (saveError) console.error('대화 저장 실패:', saveError.message);
         const answerId = savedRows?.find((r: any) => r.role === 'assistant')?.id;
-        const quickReplies = opts.rate ? ratingQuickReplies(answer, answerId, FEEDBACK_BLOCK_ID) : undefined;
+        const quickReplies = opts.quickReplies?.length ? opts.quickReplies
+          : opts.rate ? ratingQuickReplies(answer, answerId, FEEDBACK_BLOCK_ID) : undefined;
         if (callbackUrl) {
           const cbRes = await fetch(callbackUrl, {
             method: 'POST',
@@ -666,7 +703,8 @@ serve(async (req) => {
 
       // 제안·질문이 없던 답변 뒤의 "응"/"네"만 온 경우 → 무엇이 궁금한지 되묻는다 (BARE_ACCEPT 주석 참고)
       // (이 경우 acceptedSuggestion 이 false 라 menuMatches 는 원래 질문 "응"으로만 검사돼 비어 있다)
-      if (BARE_ACCEPT.test(userMessage) && !endsWithQuestion(lastAnswer)) {
+      // (되묻기 뒤의 "응"은 이어받기 split — 시설별로 나눠 답한다)
+      if (!followUp && BARE_ACCEPT.test(userMessage) && !endsWithQuestion(lastAnswer)) {
         console.log(`짧은 수락인데 직전 제안 없음 → 되묻기: ${userMessage}`);
         await finish(ACCEPT_CLARIFY);
         return;
@@ -707,11 +745,14 @@ serve(async (req) => {
       // 공단 수영장은 근로자종합복지회관·해오름스포츠센터 두 곳 — 시설마다 시간·요금·강습이 달라 섞어 답하면 틀린다.
       // searchQuery 는 재작성기가 이전 대화의 시설명을 넣은 질문이라, 앞서 시설을 말했으면 되묻지 않는다.
       // 사용자가 시설명으로 답하면 재작성기가 직전 질문과 합쳐 "해오름스포츠센터 수영장 …?" 으로 만든다.
-      const poolText = `${userMessage} ${searchQuery}`;
-      // 바로가기 메뉴 질문("수영장 직원분을 칭찬하고 싶어요")은 수영장을 되묻지 않는다
-      if (!menuMatches.length && POOL_QUESTION.test(poolText) && !POOL_FACILITY.test(poolText) && !POOL_SKIP.test(poolText)) {
-        console.log(`의도: ${intent}, 수영장 시설 되묻기: ${searchQuery}`);
-        await finish(POOL_CLARIFY);
+      // 2026-12: 수영장 전용 규칙을 clarify_topics.ts 표(수영장·캠핑장·테니스장·파크골프장)로 일반화 — 수영장 조건·문구는 그대로.
+      // 되묻을 때 시설 이름 버튼(quickReplies)을 함께 주고, 평가 버튼은 붙이지 않는다. 이어받기 직후엔 같은 주제를 다시 묻지 않는다.
+      const clarifyText = `${userMessage} ${searchQuery}`;
+      // 바로가기 메뉴 질문("수영장 직원분을 칭찬하고 싶어요")은 되묻지 않는다
+      const clarifyTopic = menuMatches.length ? null : clarifyTopicFor(clarifyText, skipTopics);
+      if (clarifyTopic) {
+        console.log(`의도: ${intent}, 시설 되묻기(${clarifyTopic.id}): ${searchQuery}`);
+        await finish(clarifyTopic.text, { quickReplies: topicQuickReplies(clarifyTopic) });
         return;
       }
 
@@ -749,7 +790,17 @@ serve(async (req) => {
 
         // 방향 판단: 도착지가 동해권이면 출발지가 필수, 아니면 도착지가 필수 (출발지 없으면 동해 가정)
         const toDonghae = ['동해', '묵호'].includes(String(slots.arr ?? ''));
-        if (!slots.arr || (toDonghae && !slots.dep)) {
+        // 버스인데 시내·시외·고속 구분도 도착지도 없으면 한 번에 묻는다: 시내버스 버튼 + TAGO 로 확인된 도착지 버튼
+        if (!followUp && busNeedsClarify(`${userMessage} ${searchQuery}`, slots.arr)) {
+          const { text, quickReplies } = busClarify(await verifiedBusDestinations(slots.date || todayYmd));
+          console.log(`의도: transport(버스 되묻기), 버튼: ${quickReplies.map((q) => q.label).join(',')}`);
+          await finish(text, { quickReplies });
+          return;
+        }
+        // 버스 되묻기 뒤엔 다시 묻지 않는다 — 도착지를 못 알아들으면 조회 없이 자료로 답한다
+        if (followUp?.topicId === 'bus' && !slots.arr) {
+          console.log(`의도: transport(버스 되묻기 뒤 도착지 없음 → 조회 생략)`);
+        } else if (!slots.arr || (toDonghae && !slots.dep)) {
           const ask = toDonghae
             ? '어디에서 출발하시나요? 출발지를 알려주시면 동해행 시간표를 오늘 기준으로 바로 조회해드릴게요.'
             : '어디로 가시는 교통편을 찾으시나요? 🚌 도착지를 알려주시면 오늘 기준 시간표를 바로 조회해드릴게요.\n예) 동서울, 서울경부, 강릉 / 기차는 서울, 청량리';
@@ -759,7 +810,7 @@ serve(async (req) => {
         }
         if (!slots.dep) slots.dep = '동해'; // 우리 도메인 기본값: 동해 출발
 
-        toolPromise = (async () => {
+        if (slots.arr) toolPromise = (async () => {
           const [bus, train] = await Promise.all([
             slots.mode !== 'train' ? busTimetable(slots.dep, slots.arr, slots.date).catch(() => '') : Promise.resolve(''),
             slots.mode !== 'bus' ? trainTimetable(slots.dep, slots.arr, slots.date).catch(() => '') : Promise.resolve(''),
@@ -1123,8 +1174,23 @@ serve(async (req) => {
       const [toolContext, contactDir] = await Promise.all([toolPromise, contactPromise]);
       const contextText = [toolContext, docsContext].filter(Boolean).join('\n\n') || "관련 문서가 없습니다.";
       const contactBlock = contactDir ? `\n\n[공식 문의 전화]\n${contactDir}` : '';
-      const menuBlock = menuMatches.length
+      // 불편사항: 시설 이름이 없으면 신고 경로·버튼을 안내한 답변 끝에 코드가 "어느 시설" 되묻기를 붙인다(clarify_topics.ts)
+      const complaintAsk = !followUp && menuMatches.some((m) => m.id === 'complaint') &&
+        complaintNeedsClarify(`${userMessage} ${searchQuery}`);
+      const menuBlock = (menuMatches.length
         ? `\n\n[바로가기 메뉴]\n${menuMatches.map((m) => `- ${m.fact}${m.path ? ` 홈페이지 경로: ${m.path}` : ''}`).join('\n')}`
+        : '') + (complaintAsk
+        ? '\n\n[불편사항 시설 되묻기]\n답변 끝에 제안 질문이나 되묻는 문장을 붙이지 마세요. 어느 시설인지 묻는 문장은 시스템이 답변 끝에 붙입니다.'
+        : '');
+      // 되묻기 이어받기: 고른 시설 기준으로 답하게 하고, 시설을 안 골랐으면 다시 묻지 말고 시설별로 나눠 답하게 한다
+      const clarifyBlock = followUp?.kind === 'pick' && followUp.topicId !== 'bus'
+        ? `\n\n[선택한 시설]\n사용자가 되묻기에 "${followUp.name}"을(를) 골랐습니다. ` +
+          (followUp.topicId === 'complaint'
+            ? `${followUp.name}의 공식 연락처를 [공식 문의 전화]에서 찾아 안내하세요. 목록에 없으면 확인이 어렵다고 말하고 대표전화를 안내하세요.`
+            : `되묻기 직전 질문("${prevQuestion}")에 ${followUp.name} 기준으로만 답하세요. 다른 시설의 자료는 쓰지 마세요.`) +
+          (followUp.note ? `\n${followUp.note}` : '')
+        : followUp?.kind === 'split'
+        ? `\n\n[시설별로 나눠 답하기]\n사용자가 시설을 고르지 않았습니다. 다시 묻지 말고 ${followUp.names.join(', ')} 각각 한두 줄로 나눠 짧게 답하세요. 자료에 없는 시설은 확인이 어렵다고 쓰세요.`
         : '';
 
       // [C] OpenAI 답변 생성
@@ -1287,7 +1353,7 @@ ${modeRules}
   바로가기 버튼은 시스템이 답변 아래에 자동으로 붙이므로, 그 메뉴의 주소(URL)나 게시판의 개별 게시글 링크는 쓰지 말고 "아래 버튼"이라고만 안내하세요. (공단 홈페이지 주소를 물은 경우만 그 주소를 적어도 됩니다)
 
 [안내 자료]
-${contextText}${contactBlock}${freeInfoBlock}${menuBlock}`,
+${contextText}${contactBlock}${freeInfoBlock}${menuBlock}${clarifyBlock}`,
           },
           ...history,
           { role: 'user', content: userMessage }
@@ -1297,7 +1363,13 @@ ${contextText}${contactBlock}${freeInfoBlock}${menuBlock}`,
       const answer = stripMarkdown(completion.choices[0].message.content ?? "").replace(MOBILE, MOBILE_MASK);
 
       // [C-2]+[D] 대화 저장 후 카카오톡 콜백 URL로 최종 답변 전송 (본 답변만 만족도 평가 버튼)
-      await finish(answer, { rate: true });
+      // 불편사항 되묻기를 붙이는 답변은 시설 버튼만 달고 평가 버튼은 붙이지 않는다
+      if (complaintAsk) {
+        console.log('불편사항 시설 되묻기 붙임');
+        await finish(answer, { quickReplies: toQuickReplies(COMPLAINT_FACILITIES), tail: COMPLAINT_ASK });
+      } else {
+        await finish(answer, { rate: true });
+      }
 
     } catch (error) {
       console.error("백그라운드 에러:", error);

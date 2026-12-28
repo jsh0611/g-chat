@@ -37,14 +37,15 @@
 
 | 파일 | 검증 내용 | 기준 |
 |---|---|---|
-| `test_feedback.js` | 피드백 반영 종단(실제 index.ts를 로컬 Deno로 기동): 문의처 오안내·"○○에 문의" 떠넘기기 금지·상담원 말투(LLM 채점), 예약 링크(textCard webLink 버튼 주소·형식), 수영장 되묻기, 교통 조회·되묻기, 관광, 인사, 프롬프트 유출 방지, 멀티턴, 바로가기 메뉴(칭찬·불편신고·SNS·시내버스·공단 홈페이지, 오매칭 방지), 만족도 평가 버튼(본 답변만·되묻기 제외), 평가 클릭 흐름(LLM 0회·대화 미저장·"응" 이어가기 — 없는 답변 id로 보내 운영 answer_feedback에 저장 안 함) (`npm test`, 케이스 이름을 인자로 주면 그 케이스만) | 29/29 |
+| `test_feedback.js` | 피드백 반영 종단(실제 index.ts를 로컬 Deno로 기동): 문의처 오안내·"○○에 문의" 떠넘기기 금지·상담원 말투(LLM 채점), 예약 링크(textCard webLink 버튼 주소·형식), 수영장 되묻기, 교통 조회·되묻기, 관광, 인사, 프롬프트 유출 방지, 멀티턴, 바로가기 메뉴(칭찬·불편신고·SNS·시내버스·공단 홈페이지, 오매칭 방지), 만족도 평가 버튼(본 답변만·되묻기 제외), 평가 클릭 흐름(LLM 0회·대화 미저장·"응" 이어가기 — 없는 답변 id로 보내 운영 answer_feedback에 저장 안 함), 되묻기 확대(캠핑장·테니스장·파크골프장·수영장·버스·불편사항: 되묻기 → 고르기/직접 입력/몰라요 → 답, 시설 이름 있으면 안 물음, 1시간 지난 되묻기는 새 질문, 되묻기 버튼과 평가 버튼 분리) (`npm test`, 케이스 이름을 인자로 주면 그 케이스만) | 48/48 (2026-12-28 3회차 47/48 — "시설 운영시간" LLM 편차) |
+| `test_clarify_topics.js` | 되묻기 표(clarify_topics.ts) 단위 테스트(LLM·DB 없음) — 수영장 문구·조건이 763a029와 같음, 주제별 되묻기 O/X, 버튼 형식, 이어받기(고르기·직접 입력·번호·몰라요·다른 질문·1시간 지남), 버스·불편사항, 표준답변 보충(추암·망상 O, 망상제2 X), index.ts 연결 | 54/54 |
 | `test_menu_links.js` | 바로가기 메뉴 매칭 단위 테스트(LLM·DB 없음) — 칭찬·불편신고·SNS·시내버스·홈페이지, 오매칭 방지 | 29/29 |
 | `test_feedback_rating.js` | 만족도 평가 단위 테스트(가짜 저장소, LLM·DB 없음) — 되묻기 판별, 버튼, 저장·재평가·이유, 3초 초과 시 waitUntil, CSV 내보내기 | 33/33 |
 | `test_manual_faq.js` | 부서 표준답변 우선 규칙 단위 테스트(LLM·DB 없음) — received 칸, 적재 헤더·metadata, 출처 표시, 관련 FAQ 보충/끼어들기 방지, index.ts 연결·프롬프트 순서, 출처별 corrections·supersede | 31/31 |
 | `test_camping.js` | 캠핑 환불·추암 입실·예약 링크 (`npm run test:camping`) | 3/3 |
-| `test_triage.js` | 시범운영 피드백 트리아지 회귀 74건(fix 42·hold 6·keep 26, 2026-12 '사실과 다른 안내' F- 7건 포함, 결과는 `logs/triage-*.json`) (`npm run test:triage`, 케이스 ID를 인자로 주면 그 케이스만) | fix·keep 전부 (hold는 부서 회신 대기라 참고용). keep S-F3(환불 방법 "카드" 누락)은 원래 있던 실패. 2026-12-28 전체 실행: fix 40/42 · hold 6/6 · keep 25/26 (F-MU5a·5b는 판정 패턴 수정 후 단독 재실행 2회 통과) |
+| `test_triage.js` | 시범운영 피드백 트리아지 회귀 75건(fix 44·hold 5·keep 26 — 2026-12-28 G-04를 G-04a 되묻기·G-04b 추암 선택 후 표준답변으로 나눠 hold→fix, 2026-12 '사실과 다른 안내' F- 7건 포함, 결과는 `logs/triage-*.json`) (`npm run test:triage`, 케이스 ID를 인자로 주면 그 케이스만) | fix·keep 전부 (hold는 부서 회신 대기라 참고용). keep S-F3(환불 방법 "카드" 누락)은 원래 있던 실패. 2026-12-28 전체 실행: fix 40/42 · hold 6/6 · keep 25/26 (F-MU5a·5b는 판정 패턴 수정 후 단독 재실행 2회 통과) |
 
-배포 전 최소 실행 조합: 단위 테스트 3개(`test_menu_links`·`test_feedback_rating`·`test_manual_faq`) + `npm test`(test_feedback.js — 교통·관광·인사·유출 방지·평가 포함) + `npm run test:triage` (프롬프트·검색·FAQ 변경 시), `npm run test:camping` 추가 (캠핑 적재·예약 링크 변경 시).
+배포 전 최소 실행 조합: 단위 테스트 4개(`test_clarify_topics`·`test_menu_links`·`test_feedback_rating`·`test_manual_faq`) + `npm test`(test_feedback.js — 교통·관광·인사·유출 방지·평가 포함) + `npm run test:triage` (프롬프트·검색·FAQ 변경 시), `npm run test:camping` 추가 (캠핑 적재·예약 링크 변경 시).
 
 ## 임시 스크립트 규칙
 
