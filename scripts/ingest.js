@@ -115,13 +115,15 @@ function parseDocuments(raw) {
   return { docs, seen, cutDocs };
 }
 
-/** data/manual_faq.json 의 공단 문서 보정·대체 목록 (파일이 없으면 빈 목록) */
+/** data/manual_faq.json 의 공단 문서 보정·대체 목록 (파일이 없으면 빈 목록).
+ *  source 가 있는 항목(예: 'campingkorea')은 다른 적재 스크립트 몫이라 뺀다 — source 생략 = 공단 홈페이지 */
 function loadManualOverrides(file = 'data/manual_faq.json') {
   if (!fs.existsSync(file)) return { corrections: [], superseded: new Set() };
   const j = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  const mine = (x) => !x.source;
   return {
-    corrections: j.corrections ?? [],
-    superseded: new Set((j.supersede ?? []).map((s) => s.doc_id)),
+    corrections: (j.corrections ?? []).filter(mine),
+    superseded: new Set((j.supersede ?? []).filter(mine).map((s) => s.doc_id)),
   };
 }
 

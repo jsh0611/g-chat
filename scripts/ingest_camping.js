@@ -34,7 +34,21 @@ const SKIP_EMBED = process.env.SKIP_EMBED === 'true';
 // ingest.js 와 같은 옛 공지 컷. 단, 상단 고정 공지와 FAQ 는 게시일과 무관하게 현재 유효하므로 제외.
 const BOARD_DATE_CUTOFF = '2025-01-01';
 
+// data/manual_faq.json 의 예약시스템용 보정·대체(source: 'campingkorea') — 부서 표준답변과 어긋나는 예약시스템 글.
+// 공단 홈페이지용(source 생략)은 scripts/ingest.js 가 적용한다. 매주 재수집돼도 유지된다.
+function loadManualOverrides(file = 'data/manual_faq.json') {
+  if (!fs.existsSync(file)) return { corrections: [], superseded: new Set() };
+  const j = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  const mine = (x) => x.source === SOURCE;
+  return {
+    corrections: (j.corrections ?? []).filter(mine),
+    superseded: new Set((j.supersede ?? []).filter(mine).map((s) => s.doc_id)),
+  };
+}
+
 function parseDocuments(raw, excluded) {
+  const { corrections, superseded } = loadManualOverrides();
+  const applied = new Set();
   const docs = [];
   const skipped = { old: 0, excluded: 0 };
   const seen = new Map();   // 이번 파일에 있던 모든 문서 → 'loaded' 또는 제외 사유 (삭제 판정용)
@@ -43,9 +57,14 @@ function parseDocuments(raw, excluded) {
     const { id, content, metadata: m = {} } = JSON.parse(line);
     const docId = m.doc_id ?? id;
     if (excluded.has(docId)) { skipped.excluded++; seen.set(docId, '중복 제거 제외 목록'); continue; }
+    if (superseded.has(docId)) { seen.set(docId, '부서 표준답변으로 대체'); continue; }
+    let body = content ?? '';
+    for (const c of corrections.filter((c) => c.doc_id === docId)) {
+      if (body.includes(c.find)) { body = body.split(c.find).join(c.replace); applied.add(c); }
+    }
     const date = normalizeDate(m.date);
     if (m.kind === 'notice' && !m.pinned && date && date < BOARD_DATE_CUTOFF) { skipped.old++; seen.set(docId, '게시일 컷'); continue; }
-    const text = normalizeTables(capAttachments(content ?? '').content);
+    const text = normalizeTables(capAttachments(body).content);
     if (!text.trim()) { seen.set(docId, '본문 없음'); continue; }
     seen.set(docId, 'loaded');
     docs.push({
@@ -59,6 +78,9 @@ function parseDocuments(raw, excluded) {
       reserveUrl: m.source_type === 'facility' ? m.reserve_url : null,
       content: text,
     });
+  }
+  for (const c of corrections) {
+    if (!applied.has(c)) console.warn(`⚠️ 보정 미적용(원문에 없음): ${c.doc_id} "${c.find}" — 예약시스템 글이 바뀌었는지 확인`);
   }
   return { docs, skipped, seen };
 }

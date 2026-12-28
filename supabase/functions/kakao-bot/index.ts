@@ -3,6 +3,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
 import OpenAI from "https://esm.sh/openai@4"
 import { HOME_URL, HOME_URL_RE, matchMenuLinks, type MenuLink } from "./menu_links.ts"
 import { handleFeedbackRequest, isFeedbackRequest, ratingQuickReplies, supabaseFeedbackStore } from "./feedback.ts"
+import { isManualFaq, manualSourceLabel, pickManualFaqs } from "./manual_faq.ts"
 
 // 만족도 평가 블록 ID(오픈빌더) — 없으면 평가 버튼을 붙이지 않는다(지금과 똑같이 동작)
 const FEEDBACK_BLOCK_ID = Deno.env.get('FEEDBACK_BLOCK_ID') || undefined;
@@ -1024,6 +1025,14 @@ serve(async (req) => {
         }
         if (cityDoc) documents = [...documents, cityDoc];
       }
+      // 질문과 관련된 부서 표준답변(manual_faq)이 검색 후보에 있는데 리랭커가 빼면 다시 넣는다 —
+      // 새로 받은 FAQ가 기존 자료와 겹치면 FAQ를 따라야 하는데, 자료에 없으면 따를 수가 없다(2026-12 요청).
+      // 관련 기준(주제어가 FAQ 제목에 있고, 질문의 장소가 FAQ 본문에 있음)은 manual_faq.ts 참고. 최대 2개.
+      const forcedFaqs = pickManualFaqs(ranked, documents, keywords, `${userMessage} ${searchQuery}`);
+      if (forcedFaqs.length) {
+        documents = [...documents, ...forcedFaqs];
+        console.log(`부서 표준답변 보충: ${forcedFaqs.map((d: any) => d.metadata?.title).join(' / ')}`);
+      }
       console.log(`검색질문: ${searchQuery}, 의도: ${intent}, 키워드: ${keywords.join(',')}, 상위 문서: ${documents.map((d: any) => d.metadata?.title).join(' / ')}`);
 
       // 무료·할인·감면 대상을 안내할 때 "자세한 기준은 공단 ○○ 페이지에서 확인" 링크를 붙인다(2026-11-12 요청).
@@ -1098,8 +1107,10 @@ serve(async (req) => {
         if (/^facility-/.test(String(d.metadata?.doc_id ?? '')) && d.metadata?.url) linkTitles.set(d.metadata.url, d.metadata.title);
       }
       const docsContext = documents.map((d: any) => {
-        // 예약시스템 자료는 출처를 붙여, 캠핑장 예약·이용료는 이 자료를 기준으로 답하게 한다
-        const content = (d.metadata?.source === 'campingkorea' ? '[출처: 동해시 관광지 통합 예약시스템]\n' : '') + cleanChunk(d.content);
+        // 출처 표시: 부서 표준답변은 받은 시점과 함께(다른 자료보다 우선), 예약시스템 자료는 캠핑장 예약·이용료 기준
+        const label = isManualFaq(d) ? `${manualSourceLabel(d)}\n`
+          : d.metadata?.source === 'campingkorea' ? '[출처: 동해시 관광지 통합 예약시스템]\n' : '';
+        const content = label + cleanChunk(d.content);
         const url = d.metadata?.url;
         // 홈페이지 첫 화면 주소는 자료에 노출하지 않는다 — 모델이 "바로가기"로 안내하면 첫 화면으로만 간다
         if (url && !seenUrl.has(url) && !HOME_URL_RE.test(url)) {
@@ -1205,6 +1216,7 @@ ${modeRules}
   • 청소년·군인: 개인 1,500원 / 단체 1,000원
   • 어린이: 개인 700원 / 단체 500원
 - "교류도시"라는 말을 쓸 때는 예외 없이 바로 뒤 괄호 안에 교류도시를 나열하세요. 교류도시는 어느 시설이든 다음 8곳으로 고정입니다: (충북 음성군, 전북 김제시, 충북 제천시, 서울 강남구, 경기 과천시, 경기 광주시, 경북 울릉군, 충남 태안군). "교류도시 20%"처럼 목록 없이 쓰지 마세요.
+- "[출처: 부서 표준답변 …]"이 붙은 자료는 담당 부서가 확정한 답입니다. 부서 표준답변과 다른 자료(공단 홈페이지, 예약시스템, 관광 정보)의 내용이 다르면 부서 표준답변을 따르세요. 부서 표준답변끼리 내용이 다르면 받은 시점(예: 2026-11 1차, 2026-12 2차)이 나중인 것을 따르세요. 이 규칙은 아래 예약시스템 기준 규칙보다 먼저 적용합니다.
 - 망상오토캠핑리조트·망상제2오토캠핑장·무릉힐링캠프장·추암오토캠핑장의 예약·이용료·할인·취소·환불·입퇴실은 "[출처: 동해시 관광지 통합 예약시스템]"이 붙은 자료를 기준으로 답하세요. 공단 홈페이지 자료와 내용이 다르면 예약시스템 자료를 따르세요.
 - 망상컨벤션센터(대관시설) 대관 문의 전화는 033-539-3621로 안내하세요.
 - "비수기 평일 단체(30인 이상) 30% 할인", "장기 체류자(2주 이상) 30% 할인", "비수기 평일 30% 할인"은 자료에 있어도 안내하지 마세요(현재 적용 여부 확인 중, 2026-11-10 요청). 할인 목록에서 빼고, 단체 할인을 물으면 이 할인은 말하지 말고 나머지 할인(교류도시 등)만 안내하세요. 예) "FICC 회원·동해시 및 교류도시(충북 음성군, 전북 김제시, …) 주민등록자 — 20%"
